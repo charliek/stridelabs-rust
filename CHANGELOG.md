@@ -11,6 +11,14 @@ for a consumer's pin.
 
 ## [Unreleased]
 
+### Changed
+
+- `scripts/downstream-check.sh`: slaudio's workspace directory is resolved per
+  ref, `backend/` when the ref has `backend/Cargo.toml` (slaudio renamed it from
+  `backend-rs/`), otherwise `backend-rs/`, so a `DOWNSTREAM_SLAUDIO_REF` from
+  before the rename keeps working. The tz and Restate `ref_has` probes use the
+  resolved directory. The slauth consumer is unchanged (`backend-rs/`).
+
 ## [0.11.2] - 2026-11-11
 
 ### Added
