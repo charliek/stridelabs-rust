@@ -91,9 +91,8 @@
 #              provision it.
 #   limen      nothing.
 #   imgmcp     nothing (its tests are hermetic).
-#   slaudio    its Rust port lives on the `rust-port` branch (main has no
-#              backend-rs), so pass DOWNSTREAM_SLAUDIO_REF=rust-port (or
-#              origin/rust-port) when the ref argument names another branch.
+#   slaudio    its Rust workspace is `backend/` on main (`backend-rs/` on a
+#              ref from before slaudio's rename, resolved per ref).
 #              A Postgres server and a Redis: SLAUDIO_TEST_DATABASE_URL and
 #              SLAUDIO_TEST_REDIS_URL, defaulting (in its own tests too) to
 #              localhost:5435 and localhost:6381 (`docker compose up -d
@@ -350,7 +349,8 @@ default_repo() ( # dir
 # consumer's own CI uses, minus --locked (see the header): tapper-rs runs
 # clippy with --all-features (its CI job tapper-rs-check), limen and spendwise
 # test with --all, slauth and imgmcp with plain `cargo test` (imgmcp's clippy
-# with --all-features), slaudio's backend-rs workspace with --workspace
+# with --all-features), slaudio's workspace (backend/, or backend-rs/ on a ref
+# from before slaudio's rename; resolved per ref below) with --workspace
 # --all-features (its CI job), lumen's lumen-rs workspace clippy with
 # --workspace --all-targets --all-features and test with --workspace (its CI
 # job lumen-rs-check), parcel's root workspace clippy with --workspace
@@ -398,7 +398,7 @@ load_consumer() {
       ;;
     slaudio)
       C_REPO=$(default_repo slaudio)
-      C_CRATE=backend-rs
+      C_CRATE=backend-rs # backend on a ref that has backend/Cargo.toml (resolved below)
       C_KIND=informational
       C_CLIPPY_FLAGS=(--workspace --all-targets --all-features)
       C_TEST_FLAGS=(--workspace --all-features)
@@ -435,9 +435,14 @@ load_consumer() {
   var=DOWNSTREAM_${C_UPPER}_DATABASE_URL
   C_DB_URL=${!var:-}
   C_DIR=$WORK/$C_NAME
-  C_CRATE_DIR=$C_DIR/$C_CRATE
   # Empty when the ref does not resolve: preflight reports that.
   C_SHA=$(git -C "$C_REPO" rev-parse --verify --quiet "$C_REF^{commit}" 2>/dev/null)
+  # slaudio renamed its workspace directory backend-rs -> backend: a ref that
+  # has backend/Cargo.toml uses it, an older ref keeps backend-rs.
+  if [ "$C_NAME" = slaudio ] && ref_has backend/Cargo.toml; then
+    C_CRATE=backend
+  fi
+  C_CRATE_DIR=$C_DIR/$C_CRATE
 }
 
 # ----------------------------------------------------------------- helpers
@@ -761,13 +766,13 @@ preflight() {
       fi
       # The schedule tests (once on the ref) read the HOST tz database and fail
       # below 2024b; until then an old host database is only worth a note.
-      if ref_has backend-rs/crates/slaudio-core/src/schedule/tests; then
+      if ref_has "$C_CRATE"/crates/slaudio-core/src/schedule/tests; then
         require_tzdata 2024b
       fi
       note_tzdata 2026c
       # The worker's Restate matrix tests (once on the ref) need the local
       # Restate server from slaudio's docker-compose.yml.
-      if ref_has backend-rs/crates/slaudio-worker/tests/scheduler_restate.rs; then
+      if ref_has "$C_CRATE"/crates/slaudio-worker/tests/scheduler_restate.rs; then
         hint="docker compose up -d restate in slaudio"
         if [ -n "${SLAUDIO_TEST_RESTATE_ADMIN_URL:-}" ]; then
           need_url_tcp "SLAUDIO_TEST_RESTATE_ADMIN_URL's Restate" "$SLAUDIO_TEST_RESTATE_ADMIN_URL" "$(scheme_port "$SLAUDIO_TEST_RESTATE_ADMIN_URL" 9070)" "$hint"
