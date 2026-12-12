@@ -162,7 +162,12 @@ for a running app may carry) and **panics** before anything connects unless:
   `::1` (bracketed or not, or IPv4-mapped); a URL with no host (a Unix
   socket) is refused;
 - every `host` or `hostaddr` query parameter is loopback too (libpq and sqlx
-  dial those instead of the authority).
+  dial those instead of the authority);
+- for a `postgres` or `postgresql` URL with no `hostaddr` parameter of its
+  own, the environment's `PGHOSTADDR` is unset, empty or a loopback IP
+  address (libpq has always honoured it, and sqlx does from 0.9.1, instead
+  of the URL's host). A `PGHOSTADDR` that is not an IP at all is refused too.
+  Other schemes ignore it.
 
 It returns the URL as given. The panic names the variable, the problem and
 the fix, never the value (a URL can carry a password). Pair it with

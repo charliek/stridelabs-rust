@@ -17,7 +17,10 @@ use std::net::IpAddr;
 /// so must every `host` or `hostaddr` query parameter (libpq and sqlx dial
 /// those instead of the URL's authority). A URL with no host (a Unix socket,
 /// `postgres:///db`) is refused too: the rule is about the host a test
-/// dials. Nothing else is checked: pair it with the probe of the server
+/// dials. For a `postgres` or `postgresql` URL with no `hostaddr` of its own,
+/// the process's `PGHOSTADDR` must be loopback too (or unset or empty): libpq
+/// has always, and sqlx since 0.9.1 does, dial it instead of the host the URL
+/// names. Nothing else is checked: pair it with the probe of the server
 /// kind (`require_postgres_at`, feature `postgres`) or, for Redis, use
 /// `require_local_redis_url` (feature `redis`), which also rules on the
 /// database number.
@@ -30,8 +33,10 @@ use std::net::IpAddr;
 ///
 /// When `var` is unset or empty, is not a URL, names no host, or names a
 /// host (in the authority or a `host`/`hostaddr` parameter) that is not
-/// loopback. The message names the variable, the problem and the fix; it
-/// never shows the value, which can carry a password.
+/// loopback, or when a postgres URL with no `hostaddr` of its own is run
+/// under a set, non-empty `PGHOSTADDR` that is not a loopback IP address (a
+/// value that is not Unicode included). The message names the variable, the
+/// problem and the fix; it never shows the value, which can carry a password.
 ///
 /// ```no_run
 /// // e.g. `export MYAPP_TEST_DATABASE_URL=postgres://dev:dev@localhost:5432/myapp_test`
@@ -39,7 +44,7 @@ use std::net::IpAddr;
 /// # let _ = url;
 /// ```
 pub fn require_local_url(var: &str) -> String {
-    require_local_url_from(var, |name| std::env::var(name).ok())
+    require_local_url_from(var, process_env)
 }
 
 /// [`require_local_url`], whose refusal for an unset (or empty) variable also
@@ -64,7 +69,26 @@ pub fn require_local_url(var: &str) -> String {
 /// # let _ = url;
 /// ```
 pub fn require_local_url_hinted(var: &str, hint: &str) -> String {
-    require_local_url_hinted_from(var, hint, |name| std::env::var(name).ok())
+    require_local_url_hinted_from(var, hint, process_env)
+}
+
+/// The process environment, as the guards read it.
+fn process_env(name: &str) -> Option<String> {
+    env_value(name, std::env::var(name))
+}
+
+/// A variable's value from `std::env::var`'s result. A value that is not
+/// Unicode reads as unset, except `PGHOSTADDR`'s: that one is set, so it is
+/// kept (lossily, so it is not an IP address and is refused) rather than read
+/// as unset and passed.
+fn env_value(name: &str, value: Result<String, std::env::VarError>) -> Option<String> {
+    match value {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotUnicode(raw)) if name == "PGHOSTADDR" => {
+            Some(raw.to_string_lossy().into_owned())
+        }
+        Err(_) => None,
+    }
 }
 
 /// The env-injectable seam behind [`require_local_url`], so unit tests reach
@@ -87,7 +111,8 @@ fn require_local_url_with(
     hint: Option<&str>,
     get: impl Fn(&str) -> Option<String>,
 ) -> String {
-    checked_local_url_hinted(var, get(var).as_deref(), hint)
+    let pghostaddr = get("PGHOSTADDR");
+    checked_local_url_hinted(var, get(var).as_deref(), hint, pghostaddr.as_deref())
         .unwrap_or_else(|refusal| panic!("{refusal}"))
 }
 
@@ -97,14 +122,18 @@ fn require_local_url_with(
 /// the tests read refusals through this one.)
 #[cfg(test)]
 pub(crate) fn checked_local_url(var: &str, value: Option<&str>) -> Result<String, String> {
-    checked_local_url_hinted(var, value, None)
+    checked_local_url_hinted(var, value, None, None)
 }
 
-/// [`checked_local_url`], with the consumer's `hint` on the unset refusal.
+/// [`checked_local_url`], with the consumer's `hint` on the unset refusal and
+/// the process's `PGHOSTADDR` (if set), which a postgres URL without a
+/// `hostaddr` of its own dials instead of its host. The Redis reader passes
+/// `None`: a Redis URL ignores it.
 pub(crate) fn checked_local_url_hinted(
     var: &str,
     value: Option<&str>,
     hint: Option<&str>,
+    pghostaddr: Option<&str>,
 ) -> Result<String, String> {
     let refuse = |problem: &str| Err(refusal(var, problem));
     let Some(raw) = value.filter(|value| !value.is_empty()) else {
@@ -131,6 +160,27 @@ pub(crate) fn checked_local_url_hinted(
             "has a `host` or `hostaddr` query parameter that is not loopback (a client dials \
              it instead of the URL's host)",
         );
+    }
+    // libpq has always honoured PGHOSTADDR for a URI that has no `hostaddr` of
+    // its own, and sqlx does from 0.9.1; an explicit `hostaddr` wins in both
+    // (and was checked above). A value that is not an IP at all is refused too,
+    // on purpose: libpq would try it, sqlx 0.9.1 silently drops it, and the
+    // guard cannot tell which client will run. Other schemes ignore it.
+    let has_hostaddr = url.query_pairs().any(|(key, _)| key == "hostaddr");
+    let postgres = matches!(url.scheme(), "postgres" | "postgresql");
+    let remote_pghostaddr = pghostaddr
+        .filter(|addr| !addr.is_empty())
+        .is_some_and(|addr| {
+            !addr
+                .parse::<IpAddr>()
+                .is_ok_and(|address| address.to_canonical().is_loopback())
+        });
+    if postgres && !has_hostaddr && remote_pghostaddr {
+        return Err(refusal(
+            var,
+            "is a postgres URL, but the environment's PGHOSTADDR is not a loopback IP address \
+             (a client dials it instead of the URL's host; unset it)",
+        ));
     }
     Ok(raw.to_owned())
 }
@@ -259,6 +309,97 @@ mod tests {
         }
     }
 
+    fn with_pghostaddr(url: &str, addr: Option<&str>) -> Result<String, String> {
+        checked_local_url_hinted(VAR, Some(url), None, addr)
+    }
+
+    /// A postgres URL under a `PGHOSTADDR` that is not loopback is refused,
+    /// naming the variable and never the address.
+    #[test]
+    fn a_non_loopback_pghostaddr_is_refused_for_a_postgres_url() {
+        for scheme in ["postgres", "postgresql"] {
+            let url = format!("{scheme}://u:hunter2@localhost/db");
+            for addr in ["192.0.2.1", "not-an-ip", "2001:db8::1", "0.0.0.0"] {
+                let message = with_pghostaddr(&url, Some(addr)).expect_err(addr);
+                assert!(message.contains("PGHOSTADDR"), "{addr}: {message}");
+                assert!(message.contains(VAR), "{addr}: {message}");
+                assert!(!message.contains(addr), "{addr}: {message}");
+                assert!(!message.contains("hunter2"), "{addr}: {message}");
+            }
+        }
+    }
+
+    /// The public entry point reads `PGHOSTADDR` through the lookup it is
+    /// handed, and panics naming it.
+    #[test]
+    #[should_panic(expected = "PGHOSTADDR")]
+    fn require_local_url_panics_on_a_remote_pghostaddr() {
+        let _ = require_local_url_from(
+            VAR,
+            lookup(&[
+                (VAR, "postgres://dev@localhost/db"),
+                ("PGHOSTADDR", "192.0.2.1"),
+            ]),
+        );
+    }
+
+    /// A `PGHOSTADDR` that is not Unicode is set, not unset: it is kept and
+    /// refused. Any other variable that is not Unicode still reads as unset.
+    #[cfg(unix)]
+    #[test]
+    fn a_pghostaddr_that_is_not_unicode_is_refused() {
+        use std::os::unix::ffi::OsStringExt as _;
+        let raw = || std::ffi::OsString::from_vec(vec![b'1', b'2', b'7', 0xff]);
+        let kept = env_value("PGHOSTADDR", Err(std::env::VarError::NotUnicode(raw())));
+        assert!(kept.is_some());
+        assert!(with_pghostaddr("postgres://dev@localhost/db", kept.as_deref()).is_err());
+        assert_eq!(
+            env_value(VAR, Err(std::env::VarError::NotUnicode(raw()))),
+            None
+        );
+        assert_eq!(
+            env_value("PGHOSTADDR", Err(std::env::VarError::NotPresent)),
+            None
+        );
+    }
+
+    /// A loopback, empty or unset `PGHOSTADDR` passes; so does any value for a
+    /// URL that is not postgres, or that carries its own (loopback) `hostaddr`.
+    #[test]
+    fn a_loopback_or_irrelevant_pghostaddr_passes() {
+        for url in [
+            "postgres://dev@localhost/db",
+            "postgresql://dev@localhost/db",
+        ] {
+            for addr in [
+                None,
+                Some(""),
+                Some("127.0.0.1"),
+                Some("::1"),
+                Some("127.0.0.7"),
+            ] {
+                assert_eq!(with_pghostaddr(url, addr).as_deref(), Ok(url), "{addr:?}");
+            }
+        }
+        for url in [
+            "redis://localhost:6390/1",
+            "postgres://dev@localhost/db?hostaddr=127.0.0.1",
+        ] {
+            assert_eq!(
+                with_pghostaddr(url, Some("192.0.2.1")).as_deref(),
+                Ok(url),
+                "{url}"
+            );
+        }
+        assert_eq!(
+            require_local_url_from(
+                VAR,
+                lookup(&[(VAR, "postgres://dev@localhost/db"), ("PGHOSTADDR", "::1")])
+            ),
+            "postgres://dev@localhost/db"
+        );
+    }
+
     /// Unset and empty are both "not set": no default is ever dialled.
     #[test]
     fn an_unset_or_empty_variable_is_refused() {
@@ -316,7 +457,7 @@ mod tests {
     fn the_hinted_unset_refusal_carries_the_hint() {
         for value in [None, Some("")] {
             assert_eq!(
-                checked_local_url_hinted(VAR, value, Some(HINT)),
+                checked_local_url_hinted(VAR, value, Some(HINT), None),
                 Err(format!(
                     "\nSTRIDELABS_TESTING_LOCAL_URL is not set. {HINT}\n\n{TAIL}"
                 ))
@@ -336,7 +477,7 @@ mod tests {
             "postgres://dev:dev@localhost:5432/app_test",
         ] {
             assert_eq!(
-                checked_local_url_hinted(VAR, Some(url), Some(HINT)),
+                checked_local_url_hinted(VAR, Some(url), Some(HINT), None),
                 checked_local_url(VAR, Some(url)),
                 "{url}"
             );

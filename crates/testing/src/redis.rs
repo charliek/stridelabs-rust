@@ -210,7 +210,7 @@ fn checked_redis_url(
     example_url: &str,
     unset_hint: Option<&str>,
 ) -> Result<String, String> {
-    let url = crate::local::checked_local_url_hinted(var, value, unset_hint)?;
+    let url = crate::local::checked_local_url_hinted(var, value, unset_hint, None)?;
     let Ok(client) = ::redis::Client::open(url.as_str()) else {
         return Err(crate::local::refusal(
             var,

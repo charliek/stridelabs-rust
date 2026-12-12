@@ -35,6 +35,15 @@ for a consumer's pin.
   before the rename keeps working. The tz and Restate `ref_has` probes use the
   resolved directory. The slauth consumer is unchanged (`backend-rs/`).
 
+### Fixed
+
+- `stridelabs-testing`: `require_local_url` (and `require_local_url_hinted`)
+  refuses a non-loopback (or non-IP) `PGHOSTADDR` for a postgres URL. libpq
+  has always honoured `PGHOSTADDR` for a URI without `hostaddr`, and sqlx does
+  from 0.9.1, so a `localhost` URL it passed could dial elsewhere. The message
+  names `PGHOSTADDR` and not its value. Ships without a feature flag, as a fix
+  to the guard's stated contract.
+
 ## [0.11.2] - 2026-11-11
 
 ### Added
