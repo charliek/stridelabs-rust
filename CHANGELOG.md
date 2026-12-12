@@ -11,6 +11,8 @@ for a consumer's pin.
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-12
+
 ### Rust 1.100.1 (what a consumer does when taking this release)
 
 This release moves the pinned toolchain from 1.97.1 to **1.100.1**, the
