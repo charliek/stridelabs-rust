@@ -584,7 +584,13 @@ mod tests {
              &dbname=other&user=v&password=w&application_name=svc&options=-c%20a%3Db",
         )
         .unwrap_or_else(|refusal| panic!("refused: {refusal}"));
-        assert_eq!(options.get_host(), "192.0.2.7");
+        // sqlx 0.9.1 keeps `hostaddr` apart: the host stays the SNI name, and
+        // the `hostaddr` is what is dialled.
+        assert_eq!(options.get_host(), "db2.example.com");
+        assert_eq!(
+            crate::dialled(&options),
+            crate::Dialled::Ip(IpAddr::from([192, 0, 2, 7]))
+        );
         assert_eq!(options.get_port(), 5433);
         assert_eq!(options.get_database(), Some("other"));
         assert_eq!(options.get_username(), "v");

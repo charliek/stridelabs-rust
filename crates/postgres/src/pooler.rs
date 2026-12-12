@@ -259,7 +259,8 @@ mod tests {
     /// The direct endpoint, local hosts, and names that merely contain
     /// "pooler" without being a `-pooler` label are not a pooler; nor is a
     /// pooler authority that `?host=` sends elsewhere (sqlx never dials it:
-    /// refusing that ambiguity is the caller's, through `neon_pooler_host`).
+    /// refusing that ambiguity is the caller's, through `neon_pooler_url`).
+    /// A `hostaddr` does not hide one (`a_pooler_host_is_detected_whatever_hostaddr_dials`).
     #[test]
     fn a_direct_host_is_not_a_pooler() {
         for url in [
@@ -270,7 +271,6 @@ mod tests {
             "postgres://u:p@my-pooler-db.example.com/db",
             "postgres://u:p@ep-x.example.com/pooler-db",
             "postgres://u:p@ep-x-pooler.example.com/db?host=127.0.0.1",
-            "postgres://u:p@ep-x-pooler.example.com/db?hostaddr=127.0.0.1",
         ] {
             assert_eq!(detected(url), None, "{url}");
         }
@@ -283,6 +283,33 @@ mod tests {
             host("ep-y-pooler")
         );
         assert_eq!(neon_pooler_host("ep-x.example.com"), None);
+    }
+
+    /// A pooler host is a pooler whatever `hostaddr` dials: Neon routes on
+    /// the SNI host, which sqlx 0.9.1 keeps (`hostaddr` is a field of its
+    /// own, dialled instead of the host). Both readers detect it, and the
+    /// premise holds: the options dial the `hostaddr`, not the pooler.
+    #[test]
+    fn a_pooler_host_is_detected_whatever_hostaddr_dials() {
+        for (url, label) in [
+            (
+                "postgres://u:p@ep-x-pooler.example.com/db?hostaddr=127.0.0.1",
+                "ep-x-pooler",
+            ),
+            (
+                "postgres://u:p@ep-x.example.com/db?host=ep-y-pooler.example.com&hostaddr=127.0.0.1",
+                "ep-y-pooler",
+            ),
+        ] {
+            let options = connect_options(url).unwrap_or_else(|refusal| panic!("{url}: {refusal}"));
+            assert_eq!(
+                crate::dialled(&options),
+                crate::Dialled::Ip(std::net::IpAddr::from([127, 0, 0, 1])),
+                "premise: the hostaddr is dialled: {url}"
+            );
+            assert_eq!(neon_pooler(&options), host(label), "{url}");
+            assert_eq!(detected_in_url(url), host(label), "{url}");
+        }
     }
 
     /// Neon routes by an `endpoint=` (or the deprecated `project=`) token in
@@ -387,20 +414,18 @@ mod tests {
     }
 
     /// An ambiguous URL names a pooler where sqlx will not dial it: in the
-    /// authority (as is, or percent-encoded) while `?host=`/`?hostaddr=`
-    /// redirects the connection, or in a `host` value a later `host` or
-    /// `hostaddr` overrides. tapper's and lumen's migrate refusal cases, with
-    /// the control on each: `neon_pooler` (the dialled host only) finds
-    /// nothing. A `hostaddr` cannot name one: it must be an IP address.
+    /// authority (as is, or percent-encoded) while `?host=` redirects the
+    /// connection, or in a `host` value a later `host` overrides. tapper's
+    /// and lumen's migrate refusal cases, with the control on each:
+    /// `neon_pooler` (the host sqlx uses only) finds nothing. (A `hostaddr`
+    /// overrides no host from sqlx 0.9.1: a pooler host behind one is
+    /// detected by both readers, above.) A `hostaddr` cannot name one: it must
+    /// be an IP address.
     #[test]
     fn a_pooler_named_anywhere_in_the_url_is_detected() {
         for (url, label) in [
             (
                 "postgres://u:p@ep-x-pooler.example.com/db?host=127.0.0.1",
-                "ep-x-pooler",
-            ),
-            (
-                "postgres://u:p@ep-x-pooler.example.com/db?hostaddr=127.0.0.1",
                 "ep-x-pooler",
             ),
             (
@@ -411,13 +436,13 @@ mod tests {
                 "postgres://u:p@ep-x.example.com/db?host=ep-y-pooler.example.com&host=127.0.0.1",
                 "ep-y-pooler",
             ),
-            (
-                "postgres://u:p@ep-x.example.com/db?host=ep-y-pooler.example.com&hostaddr=127.0.0.1",
-                "ep-y-pooler",
-            ),
         ] {
             assert_eq!(detected_in_url(url), host(label), "{url}");
-            assert_eq!(detected(url), None, "the control: sqlx dials no pooler: {url}");
+            assert_eq!(
+                detected(url),
+                None,
+                "the control: sqlx dials no pooler: {url}"
+            );
         }
         assert_eq!(
             connect_options("postgres://u:p@ep-x.example.com/db?hostaddr=ep-y-pooler.example.com")
