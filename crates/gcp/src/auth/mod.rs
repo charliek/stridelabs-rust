@@ -992,7 +992,7 @@ impl Inner {
         #[cfg(test)]
         if self
             .panics_left
-            .fetch_update(
+            .try_update(
                 std::sync::atomic::Ordering::SeqCst,
                 std::sync::atomic::Ordering::SeqCst,
                 |left| left.checked_sub(1),

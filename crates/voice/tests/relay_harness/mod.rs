@@ -303,6 +303,9 @@ impl Harness {
     }
 
     /// An upgrade to `/voice/stream{query}`.
+    // A refused upgrade is the answer a test reads whole; boxing it buys a
+    // test harness nothing.
+    #[allow(clippy::result_large_err)]
     pub async fn try_open(&self, query: &str) -> Result<Client, Answer> {
         try_open_at(self.addr, query).await
     }
@@ -429,6 +432,7 @@ impl Harness {
 }
 
 /// An upgrade to `/voice/stream{query}` at `addr` (a harness's door).
+#[allow(clippy::result_large_err)] // as `Harness::try_open`
 pub async fn try_open_at(addr: SocketAddr, query: &str) -> Result<Client, Answer> {
     let url = format!("ws://{addr}/voice/stream{query}");
     match timeout(WAIT, tokio_tungstenite::connect_async(url))

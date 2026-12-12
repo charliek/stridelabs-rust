@@ -1044,7 +1044,7 @@ impl Inner {
         use std::sync::atomic::Ordering::SeqCst;
         if self
             .panics_left
-            .fetch_update(SeqCst, SeqCst, |left| left.checked_sub(1))
+            .try_update(SeqCst, SeqCst, |left| left.checked_sub(1))
             .is_ok()
         {
             panic!("injected JWKS fetch panic");
