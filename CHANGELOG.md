@@ -11,8 +11,24 @@ for a consumer's pin.
 
 ## [Unreleased]
 
+### Added
+
+- `stridelabs-postgres`: **`dialled(&PgConnectOptions) -> Dialled`** and
+  `#[non_exhaustive] enum Dialled { Socket(PathBuf), Ip(IpAddr), Name(String) }`:
+  the address sqlx dials (a socket, else the `hostaddr`, else the host, an IP
+  unbracketed), read correctly on sqlx 0.9.0 and 0.9.1. A check about where a
+  connection goes (a loopback guard, a local-only rule, a relay's upstream)
+  reads this; one about whom it talks to (Neon pooler detection, TLS) reads
+  the host.
+
 ### Changed
 
+- `stridelabs-postgres`: docs only. `neon_pooler` deliberately reads the SNI
+  host (the name sent as SNI, which Neon routes on, and checked by TLS under
+  `verify-full`), not the dialled address, and
+  `connect_options` notes that at sqlx 0.9.1 a `PGHOSTADDR` redirects a URL
+  that names a host. The test relay of the guard suite refuses an upstream
+  that dials a socket (and, from sqlx 0.9.1, a `hostaddr`).
 - `scripts/downstream-check.sh`: slaudio's workspace directory is resolved per
   ref, `backend/` when the ref has `backend/Cargo.toml` (slaudio renamed it from
   `backend-rs/`), otherwise `backend-rs/`, so a `DOWNSTREAM_SLAUDIO_REF` from

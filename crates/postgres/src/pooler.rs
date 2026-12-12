@@ -50,9 +50,12 @@ impl fmt::Display for PoolerRef {
 /// Whether `options` reach Neon's pooled endpoint, either way Neon routes a
 /// connection to it:
 ///
-/// - **the host** sqlx will dial (after `?host=`/`?hostaddr=` and the
-///   `PGHOST`/`PGHOSTADDR` fallback) has a `-pooler` label, as is or
-///   percent-decoded ([`neon_pooler_host`]);
+/// - **the host** sent as SNI, which is what Neon routes on (and what TLS
+///   checks under `verify-full`; after
+///   `?host=` and the `PGHOST` fallback) has a `-pooler` label, as is or
+///   percent-decoded ([`neon_pooler_host`]). This is deliberately the host,
+///   not [`dialled`](crate::dialled): with sqlx 0.9.1 a `hostaddr` no longer
+///   hides a pooler host;
 /// - **the startup options** sqlx will send (`PGOPTIONS` plus every
 ///   `options=`) select a `-pooler` endpoint: a token `endpoint=<id>-pooler`
 ///   or `project=<id>-pooler`, case-insensitively, also after a `-c` or `--`
@@ -94,16 +97,16 @@ pub fn neon_pooler(options: &PgConnectOptions) -> Option<PoolerRef> {
 /// whether `url` reaches Neon's pooled endpoint, or names it anywhere a
 /// reader could take it to.
 ///
-/// sqlx (like libpq) dials the last `?host=` or `?hostaddr=` instead of the
-/// URL's authority, so `ep-x-pooler.example.com/db?host=127.0.0.1` dials
+/// sqlx (like libpq) takes the last `?host=` instead of the URL's authority
+/// (and, before 0.9.1, `?hostaddr=` too), so `ep-x-pooler.example.com/db?host=127.0.0.1` dials
 /// `127.0.0.1` and [`neon_pooler`] finds nothing. Such a URL is ambiguous:
 /// whoever wrote it may have meant the pooler, and the next edit (dropping
 /// the parameter) reaches it. So this also reads, through
 /// [`neon_pooler_host`], the URL's authority (as is and percent-decoded) and
-/// every `host` query value, dialled or not. (`hostaddr` values need no
-/// reading: [`connect_options`](crate::connect_options) accepts only an IP
-/// address there, which has no label.) A host is reported before an
-/// endpoint, and the dialled host before the others.
+/// every `host` query value, whether it names the host or not. (`hostaddr`
+/// values need no reading: [`connect_options`](crate::connect_options)
+/// accepts only an IP address there, which has no label.) A host is
+/// reported before an endpoint, and the options' own host before the others.
 ///
 /// `options` must be what [`connect_options`](crate::connect_options)
 /// returned for this `url`: the dialled host and the startup options come

@@ -1283,3 +1283,14 @@ async fn a_caller_cancelled_while_its_set_local_answer_is_held_leaves_no_transac
         })
         .await;
 }
+
+/// The relay refuses an upstream that dials a socket: it relays TCP to the
+/// URL's host, so a client built from a socket upstream would bypass it.
+/// (Its `hostaddr` refusal can only fire on sqlx 0.9.1, which keeps
+/// `hostaddr` apart from the host; its control lands with that bump.)
+#[tokio::test]
+#[should_panic(expected = "these tests relay TCP to the URL's host")]
+async fn the_relay_refuses_an_upstream_that_dials_a_socket() {
+    let socket = connect_options("postgres://u@h/db?host=/tmp/pg").expect("a socket host");
+    let _ = Relay::start(socket, Fault::None).await;
+}

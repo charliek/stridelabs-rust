@@ -28,6 +28,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use sqlx::postgres::{PgConnectOptions, PgSslMode};
+use sqlx::ConnectOptions as _;
+use stridelabs_postgres::Dialled;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::AbortHandle;
@@ -102,10 +104,45 @@ impl Shared {
     }
 }
 
+/// Whether a client pointed at the relay with `.host(..).port(..)` could still
+/// go elsewhere: a socket wins over both, and from sqlx 0.9.1 `.host()` leaves
+/// a `hostaddr` in place, so any `hostaddr` (even one equal to the host) would
+/// be dialled on the relay's port. The `hostaddr` is read from a sanitised
+/// clone's URL, as `dialled` does, so nothing the caller wrote is formatted.
+fn dials_elsewhere(options: &PgConnectOptions) -> bool {
+    if matches!(stridelabs_postgres::dialled(options), Dialled::Socket(_)) {
+        return true;
+    }
+    options
+        .clone()
+        .username("u")
+        .password("")
+        .host("h")
+        .database("d")
+        .ssl_root_cert("r")
+        .ssl_client_cert("c")
+        .ssl_client_key("k")
+        .to_url_lossy()
+        .query_pairs()
+        .any(|(key, _)| key == "hostaddr")
+}
+
 impl Relay {
     /// A relay on an ephemeral loopback port to `upstream`'s host and port,
     /// applying `fault`.
+    ///
+    /// # Panics
+    ///
+    /// On an upstream that carries a socket or a `hostaddr` (from the URL or
+    /// `PGHOSTADDR`): the relay dials the host over TCP, so either would let
+    /// a client reach the database without it. The message never carries the
+    /// URL.
     pub async fn start(upstream: PgConnectOptions, fault: Fault) -> Relay {
+        assert!(
+            !dials_elsewhere(&upstream),
+            "these tests relay TCP to the URL's host; drop `hostaddr` and a socket `host=` from \
+             DATABASE_URL and unset PGHOSTADDR and a socket PGHOST"
+        );
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind a relay port");

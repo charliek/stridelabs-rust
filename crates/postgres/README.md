@@ -64,6 +64,7 @@ if let Some(pool) = &pool {
 | `connect_options(url) -> Result<PgConnectOptions, UrlRefusal>` | The URL checked, then parsed by sqlx: a query-parameter allow-list, no `search_path`, no NUL byte, no password file (below). |
 | `UrlRefusal` | `NotAUrl`, `Scheme`, `UnsupportedParameters { named, unnamed }`, `InvalidValue`, `Unparseable`, `SearchPath`, `NulByte`. `#[non_exhaustive]`; its text never carries a value. |
 | `SUPPORTED_URL_PARAMETERS`, `IGNORED_URL_PARAMETERS` | The lists the allow-list is made of. |
+| `dialled(&PgConnectOptions) -> Dialled` | The address the options dial: `Socket(path)`, `Ip(addr)` (a `hostaddr`, else an IP host, unbracketed) or `Name(host)`. A check about where a connection goes (a loopback guard, a local-only rule, a relay's upstream) reads this; one about whom it talks to (`neon_pooler`, TLS) reads the host. `#[non_exhaustive]`. |
 | `error_summary(&sqlx::Error) -> ErrorSummary` | `database error SQLSTATE 23505 (unique violation)`, `I/O error (ConnectionRefused)`, `protocol error`, …: a SQLSTATE and a fixed description, or a fixed class name. Its `Debug` is its `Display`. |
 | `lazy_pool(options, PoolSettings) -> PgPool` | The pool, built without connecting (inside a Tokio runtime). |
 | `PoolSettings` | `max_connections`, `acquire_timeout`, `idle_timeout`, `max_lifetime`, `test_before_acquire`; defaults are sqlx 0.9's own, pinned. `pool_options()` hands sqlx's `PgPoolOptions` to a consumer that needs more (an `after_connect` hook). |

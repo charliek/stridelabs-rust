@@ -262,6 +262,13 @@ const ENVIRONMENT_FIELDS: [(&str, &str); 7] = [
 /// themselves. (A real process environment cannot hold a NUL, each entry
 /// being a C string; they are checked for completeness.)
 ///
+/// **`PGHOSTADDR`.** At sqlx 0.9.1 a `PGHOSTADDR` in the environment redirects
+/// a URL that names a host (the address is dialled, the URL's host is still
+/// the name TLS checks under `verify-full` and sends as SNI); an explicit
+/// `?hostaddr=` overrides it, a socket wins over both, and a value that is not
+/// an IP address is ignored. At 0.9.0 the URL's host won. Read what is dialled with
+/// [`dialled`](crate::dialled), not `get_host()`.
+///
 /// **Never log what it returns**: sqlx's derived `Debug` of
 /// `PgConnectOptions` prints the password.
 ///
