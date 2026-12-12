@@ -11,6 +11,8 @@ for a consumer's pin.
 
 ## [Unreleased]
 
+## [0.11.3] - 2026-12-11
+
 ### sqlx 0.9.1: host checks and begin-guard controls (read before taking it)
 
 This release's lock moves to sqlx 0.9.1. The crates still require
