@@ -16,7 +16,21 @@
 //! The guard here is fast (`GUARD`: a 1 s `BEGIN`, a 500 ms probe, a 5 s
 //! window), so no test waits out lumen's production 5 s / 30 s. Every test
 //! has its negative control: the same fault without the guard (a pool
-//! without the hook, or sqlx's own `begin`), or the window left closed.
+//! without the hook, or a `begin` cleaned up only after its answer), or the
+//! window left closed.
+//!
+//! **sqlx's own `begin` is no control for a cut `BEGIN`.** sqlx 0.9.0 raised
+//! the transaction depth only once the `BEGIN`'s answer was read, so its
+//! `begin` cut in the window left the connection inside the transaction; the
+//! controls used it. 0.9.1 raises the depth first, and the dropped `BEGIN`
+//! queues its `ROLLBACK`, so that control would now pass for the wrong
+//! reason. The controls use [`begin_cleaned_up_only_after_its_answer`]
+//! instead (0.9.0's bug, reproduced on purpose): it leaves the transaction
+//! when cut (or when its `BEGIN` is answered with an error), and nothing when
+//! it completes successfully (each control's sibling), and every cut
+//! is proven to land in the window (the caller cancelled, the answer still
+//! held). The canary [`sqlx_own_begin_leaves_no_transaction_since_0_9_1`]
+//! pins sqlx's fix.
 
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -204,6 +218,55 @@ async fn cancel<T>(caller: JoinHandle<T>) {
     let _ = caller.await;
 }
 
+/// Cut `caller` in the window, and prove the cut landed there: once the
+/// relay holds the `BEGIN`'s answer, abort the caller; it must end
+/// CANCELLED (it had not finished), and the answer must still be held (not
+/// a byte of it reached the client). So whatever the `begin` under test
+/// does, the server had the `BEGIN` and the client not its answer.
+async fn cut_in_the_window<T: std::fmt::Debug>(relay: &Relay, caller: JoinHandle<T>) {
+    relay.until_fired(REACH).await;
+    caller.abort();
+    let outcome = caller.await;
+    assert!(
+        outcome
+            .as_ref()
+            .is_err_and(tokio::task::JoinError::is_cancelled),
+        "the cut was a cancellation: {outcome:?}"
+    );
+    assert!(
+        relay.answer_held(),
+        "the relay still held the BEGIN's answer when the caller was cut"
+    );
+}
+
+/// Run `begin` under an outer `begin_timeout` that must cut it in the
+/// window: the bound fires, after the `BEGIN` reached the relay, with its
+/// answer still held.
+async fn cut_by_the_bound<F: std::future::Future>(relay: &Relay, begin: F) {
+    let outcome = tokio::time::timeout(GUARD.begin_timeout(), begin).await;
+    assert!(outcome.is_err(), "the outer bound cut it off");
+    assert_eq!(relay.fired(), 1, "the BEGIN reached the relay first");
+    assert!(
+        relay.answer_held(),
+        "the relay still held the BEGIN's answer when the bound cut it"
+    );
+}
+
+/// sqlx 0.9.0's cut-`BEGIN` bug, reproduced on purpose for the controls: a
+/// `BEGIN` on a checked-out connection whose cleanup, its `ROLLBACK`, is
+/// sent only once the `BEGIN`'s answer has been read (0.9.0's `begin` raised
+/// the depth, and so queued a `ROLLBACK` on drop, only then). Cut before
+/// that, nothing ends the transaction: the connection goes back to the pool
+/// inside it; so does a `BEGIN` answered with an error, as the `?` skips the
+/// `ROLLBACK`. Completed successfully, it leaves nothing. A raw `BEGIN`, so sqlx
+/// tracks no transaction and its own fix does not apply.
+async fn begin_cleaned_up_only_after_its_answer(pool: &PgPool) -> Result<(), sqlx::Error> {
+    let mut connection = pool.acquire().await?;
+    sqlx::raw_sql("BEGIN").execute(&mut *connection).await?;
+    sqlx::raw_sql("ROLLBACK").execute(&mut *connection).await?;
+    Ok(())
+}
+
 /// `caller`'s outcome, which must come within [`slot_back_within`]: `what`
 /// was given up on within the bound.
 async fn given_up_within_the_bound(
@@ -301,6 +364,62 @@ impl Server {
         .await
         .expect("read the write from another connection");
         seen == 1
+    }
+
+    /// `pool` (its connections tagged `name`), once they are all back in it,
+    /// left nothing behind: no backend idle in a transaction, the next
+    /// checkout outside one, and an autocommit write durable. `what` heads
+    /// every failure.
+    async fn assert_left_nothing(&self, pool: &PgPool, name: &str, what: &str) {
+        until_released(pool).await;
+        assert_eq!(
+            self.backends(name).await.1,
+            0,
+            "{what}: a backend is idle in a transaction"
+        );
+        let mut connection = pool.acquire().await.expect("a checkout");
+        assert!(
+            outside_a_transaction(&mut connection).await,
+            "{what}: the next checkout is inside a transaction"
+        );
+        drop(connection);
+        until_released(pool).await;
+        assert!(
+            self.write_is_durable(pool).await,
+            "{what}: an autocommit write joined a transaction"
+        );
+    }
+
+    /// The controls' sibling: [`begin_cleaned_up_only_after_its_answer`] on
+    /// `pool` (warmed, through `relay` holding the `BEGIN`'s answer), the
+    /// answer released after `hold` and NOT cut: it leaves nothing, so what
+    /// a control's cut leaves is the cut's.
+    async fn assert_an_uncut_begin_leaves_nothing(
+        &self,
+        pool: &PgPool,
+        relay: &Relay,
+        name: &str,
+        hold: Duration,
+        what: &str,
+    ) {
+        let caller = {
+            let pool = pool.clone();
+            tokio::spawn(async move { begin_cleaned_up_only_after_its_answer(&pool).await })
+        };
+        relay.until_fired(REACH).await;
+        tokio::time::sleep(hold).await;
+        relay.release();
+        caller
+            .await
+            .expect("the caller's task")
+            .unwrap_or_else(|error| panic!("{what}: {}", error_summary(&error)));
+        assert_eq!(relay.fired(), 1);
+        assert_eq!(
+            relay.statements_of(name).last().map(String::as_str),
+            Some("ROLLBACK"),
+            "{what}: its cleanup ran"
+        );
+        self.assert_left_nothing(pool, name, what).await;
     }
 
     /// Until `pool`'s slots are all free (idle, or closed) and none of its
@@ -639,11 +758,14 @@ async fn a_guarded_pool_probes_a_connection_released_inside_a_transaction() {
 /// **G1.** A caller cut off after Postgres received its `BEGIN` but before
 /// the answer came back leaves no transaction behind: the guard's task
 /// reads the answer and drops the transaction at depth one. The relay holds
-/// the answer until the caller is aborted, then lets it through. After: no
-/// backend idle in a transaction, and an autocommit write is durable. The
-/// control: sqlx's own `begin` (through the guarded pool's `Deref`, the
-/// hole the README names) cut off the same way leaves the connection idle
-/// in the transaction, and the write joins it, invisible.
+/// the answer until the caller is aborted, then lets it through; the cut is
+/// proven to land in that window ([`cut_in_the_window`]). After: no backend
+/// idle in a transaction, and an autocommit write is durable. The control:
+/// a `begin` cleaned up only after its answer (sqlx 0.9.0's bug,
+/// [`begin_cleaned_up_only_after_its_answer`], through the guarded pool's
+/// `Deref`, the hole the README names) cut off the same way leaves the
+/// connection idle in the transaction, and the write joins it, invisible;
+/// its sibling, the same `begin` not cut, leaves nothing.
 #[tokio::test]
 async fn a_begin_cut_off_half_way_leaves_no_transaction() {
     let server = Server::start("g1").await;
@@ -659,12 +781,11 @@ async fn a_begin_cut_off_half_way_leaves_no_transaction() {
                         if guarded_begin {
                             let _ = pool.begin(BOUND, TxBounds::NONE).await;
                         } else {
-                            let _ = PgPool::begin(&pool).await;
+                            let _ = begin_cleaned_up_only_after_its_answer(&pool).await;
                         }
                     })
                 };
-                relay.until_fired(REACH).await;
-                cancel(caller).await;
+                cut_in_the_window(&relay, caller).await;
                 relay.release();
                 until_released(&pool).await;
                 assert_eq!(relay.fired(), 1);
@@ -675,11 +796,30 @@ async fn a_begin_cut_off_half_way_leaves_no_transaction() {
                     assert_eq!(stuck, 0, "the guarded begin left no transaction");
                     assert!(durable, "the autocommit write is durable on its own");
                 } else {
-                    assert_eq!(stuck, 1, "control: sqlx's begin left one");
+                    assert_eq!(
+                        stuck, 1,
+                        "control: a begin cleaned up only after its answer left one"
+                    );
                     assert!(!durable, "control: the write joined it");
                 }
                 pool.close().await;
             }
+
+            // The control's sibling: the same begin, the answer released at
+            // once, not cut.
+            let relay = Relay::start(upstream(), Fault::HoldBeginAnswer).await;
+            let name = unique("g1");
+            let pool = guarded(&relay, &name, 1).await;
+            server
+                .assert_an_uncut_begin_leaves_nothing(
+                    &pool,
+                    &relay,
+                    &name,
+                    Duration::ZERO,
+                    "G1's control, not cut",
+                )
+                .await;
+            pool.close().await;
         })
         .await;
 }
@@ -801,8 +941,11 @@ async fn a_caller_dropped_on_a_begin_never_answered_frees_its_slot() {
 /// the late answer opened: the probe drains the answer and ends the
 /// transaction (or closes the connection). No backend idle in a
 /// transaction; the next checkout is outside one; an autocommit write is
-/// durable. The control: without the hook, the same late answer is drained
-/// by sqlx's `ping`, and the next checkout is inside the transaction.
+/// durable. The control: without the hook, a `begin` cleaned up only after
+/// its answer (sqlx 0.9.0's bug) cut by the same bound in the window: the
+/// late answer is drained by sqlx's `ping`, and the next checkout is inside
+/// the transaction. Its sibling, the same `begin` and the same late answer
+/// with no bound, leaves nothing.
 #[tokio::test]
 async fn a_begin_answered_after_the_bound_never_returns_inside_its_transaction() {
     let server = Server::start("g4").await;
@@ -816,6 +959,10 @@ async fn a_begin_answered_after_the_bound_never_returns_inside_its_transaction()
             let held_at = relay.until_fired(REACH).await;
             let outcome = given_up_within_the_bound(caller, "the BEGIN").await;
             assert!(outcome.is_err(), "the caller had its error first");
+            assert!(
+                relay.answer_held(),
+                "the BEGIN's answer was still held when the guard gave it up"
+            );
             relay.release();
             server
                 .assert_the_slot_comes_back(&pool, &name, held_at, "G4")
@@ -836,8 +983,7 @@ async fn a_begin_answered_after_the_bound_never_returns_inside_its_transaction()
             let relay = Relay::start(upstream(), Fault::HoldBeginAnswer).await;
             let name = unique("g4");
             let pool = unguarded(&relay, &name, 1).await;
-            let late = tokio::time::timeout(GUARD.begin_timeout(), pool.begin()).await;
-            assert!(late.is_err(), "control: the outer bound cut it off");
+            cut_by_the_bound(&relay, begin_cleaned_up_only_after_its_answer(&pool)).await;
             relay.release();
             until_released(&pool).await;
             let mut connection = pool.acquire().await.expect("a checkout");
@@ -848,6 +994,21 @@ async fn a_begin_answered_after_the_bound_never_returns_inside_its_transaction()
             drop(connection);
             until_released(&pool).await;
             assert_eq!(server.backends(&name).await.1, 1, "control: idle in it");
+            pool.close().await;
+
+            // The control's sibling: the same late answer, no bound.
+            let relay = Relay::start(upstream(), Fault::HoldBeginAnswer).await;
+            let name = unique("g4");
+            let pool = unguarded(&relay, &name, 1).await;
+            server
+                .assert_an_uncut_begin_leaves_nothing(
+                    &pool,
+                    &relay,
+                    &name,
+                    GUARD.begin_timeout(),
+                    "G4's control, not cut",
+                )
+                .await;
             pool.close().await;
         })
         .await;
@@ -992,9 +1153,16 @@ async fn the_bounds_are_the_first_statement_and_the_server_applies_them() {
 /// idle) opens the window, so its release is probed and the next checkout
 /// is outside any transaction. On a current-thread runtime the release
 /// (spawned as sqlx dropped the connection inside its own future) cannot
-/// run before the window opens: README, residual 1. The control: the same
-/// fault on a pool without the hook, through sqlx's own `begin`, hands the
-/// next checkout a connection inside the transaction.
+/// run before the window opens: README, residual 1. The probe itself is
+/// observed: the release ran the probe's `ROLLBACK` after the one sqlx 0.9.1
+/// queues for a `BEGIN` answered with an error, so a guard that logged the
+/// failure but never opened the window would fail here (sqlx's own
+/// `ROLLBACK` alone would leave the connection clean). The control: the same
+/// fault on a pool without the hook, through a `begin` cleaned up only
+/// after its answer (sqlx 0.9.0's shape: no `ROLLBACK` for a `BEGIN` that
+/// failed), hands the next checkout a connection inside the transaction.
+/// Its sibling: the same `begin` with no fault injected completes and leaves
+/// nothing, so what the control leaves is the injected error's.
 #[tokio::test(flavor = "current_thread")]
 async fn a_begin_error_after_the_server_entered_the_transaction_is_probed_on_a_current_thread_runtime(
 ) {
@@ -1005,6 +1173,7 @@ async fn a_begin_error_after_the_server_entered_the_transaction_is_probed_on_a_c
             let relay = Relay::start(upstream(), Fault::AnswerBeginWithError).await;
             let name = unique("g7");
             let pool = guarded(&relay, &name, 1).await;
+            let before = relay.statements_of(&name).len();
             let failure = pool
                 .begin(BOUND, TxBounds::NONE)
                 .await
@@ -1015,7 +1184,13 @@ async fn a_begin_error_after_the_server_entered_the_transaction_is_probed_on_a_c
                 "database error SQLSTATE XX000 (internal error)"
             );
             assert_eq!(relay.fired(), 1);
+            assert!(!relay.answer_held(), "the client had the injected answer");
             until_released(&pool).await;
+            assert_eq!(
+                relay.statements_of(&name)[before..],
+                ["BEGIN", "ROLLBACK", "ROLLBACK"],
+                "sqlx 0.9.1's queued ROLLBACK, then the guard's probe: the window opened"
+            );
             let mut connection = pool.acquire(BOUND).await.expect("a checkout");
             assert!(
                 outside_a_transaction(&mut connection).await,
@@ -1034,7 +1209,9 @@ async fn a_begin_error_after_the_server_entered_the_transaction_is_probed_on_a_c
             let relay = Relay::start(upstream(), Fault::AnswerBeginWithError).await;
             let name = unique("g7");
             let pool = unguarded(&relay, &name, 1).await;
-            let failure = pool.begin().await.expect_err("control: the BEGIN failed");
+            let failure = begin_cleaned_up_only_after_its_answer(&pool)
+                .await
+                .expect_err("control: the BEGIN failed");
             assert!(matches!(failure, sqlx::Error::Database(_)), "{failure:?}");
             assert_eq!(relay.fired(), 1);
             until_released(&pool).await;
@@ -1044,6 +1221,88 @@ async fn a_begin_error_after_the_server_entered_the_transaction_is_probed_on_a_c
                 "control: without the hook the next checkout is inside the transaction"
             );
             drop(connection);
+            pool.close().await;
+
+            // The control's sibling: the same begin, no fault injected.
+            let relay = Relay::start(upstream(), Fault::None).await;
+            let name = unique("g7");
+            let pool = unguarded(&relay, &name, 1).await;
+            let before = relay.statements_of(&name).len();
+            begin_cleaned_up_only_after_its_answer(&pool)
+                .await
+                .unwrap_or_else(|error| {
+                    panic!("G7's control, no fault: {}", error_summary(&error))
+                });
+            assert_eq!(
+                relay.statements_of(&name)[before..],
+                ["BEGIN", "ROLLBACK"],
+                "G7's control, no fault: its cleanup ran"
+            );
+            server
+                .assert_left_nothing(&pool, &name, "G7's control, no fault")
+                .await;
+            pool.close().await;
+        })
+        .await;
+}
+
+/// **The canary: sqlx's own `begin` leaves no transaction since 0.9.1.**
+/// sqlx-postgres 0.9.1 raises the transaction depth BEFORE it awaits the
+/// `BEGIN`'s answer (and unwinds it when the `BEGIN` did not take), so a
+/// `begin` dropped in the window, or answered with an error after the server
+/// entered the transaction, queues its `ROLLBACK`, which the release flushes.
+/// (A `BEGIN` answered idle with no error, sqlx's `BeginFailed`, unwinds the
+/// depth first and queues nothing: not covered here, nor fixed upstream.) On a pool
+/// without the hook, under G1's, G4's and G7's faults (the cut proven to land
+/// in the window), sqlx's own `begin` leaves nothing. This is why the
+/// controls above no longer use it. If this fails, sqlx regressed its fix:
+/// the guard's cancel-safety is again what stands between a cut `BEGIN` and
+/// the next borrower (as it still is for a consumer that resolves 0.9.0).
+#[tokio::test]
+async fn sqlx_own_begin_leaves_no_transaction_since_0_9_1() {
+    const REGRESSED: &str = "sqlx's own begin left a transaction behind: sqlx regressed its 0.9.1 \
+                             fix (the depth raised before the BEGIN's answer is awaited)";
+    let server = Server::start("canary").await;
+    server
+        .run("the canary", async {
+            // G1's fault: the caller aborted while the answer is held.
+            let relay = Relay::start(upstream(), Fault::HoldBeginAnswer).await;
+            let name = unique("canary-cut");
+            let pool = unguarded(&relay, &name, 1).await;
+            let caller = {
+                let pool = pool.clone();
+                tokio::spawn(async move {
+                    let _ = pool.begin().await;
+                })
+            };
+            cut_in_the_window(&relay, caller).await;
+            relay.release();
+            server
+                .assert_left_nothing(&pool, &name, &format!("cut by an abort: {REGRESSED}"))
+                .await;
+            pool.close().await;
+
+            // G4's: cut by an outer bound, the answer let through late.
+            let relay = Relay::start(upstream(), Fault::HoldBeginAnswer).await;
+            let name = unique("canary-bound");
+            let pool = unguarded(&relay, &name, 1).await;
+            cut_by_the_bound(&relay, pool.begin()).await;
+            relay.release();
+            server
+                .assert_left_nothing(&pool, &name, &format!("cut by a bound: {REGRESSED}"))
+                .await;
+            pool.close().await;
+
+            // G7's: an error after the server entered the transaction.
+            let relay = Relay::start(upstream(), Fault::AnswerBeginWithError).await;
+            let name = unique("canary-error");
+            let pool = unguarded(&relay, &name, 1).await;
+            let failure = pool.begin().await.expect_err("the BEGIN failed");
+            assert!(matches!(failure, sqlx::Error::Database(_)), "{failure:?}");
+            assert_eq!(relay.fired(), 1);
+            server
+                .assert_left_nothing(&pool, &name, &format!("a failed BEGIN: {REGRESSED}"))
+                .await;
             pool.close().await;
         })
         .await;
@@ -1282,4 +1541,36 @@ async fn a_caller_cancelled_while_its_set_local_answer_is_held_leaves_no_transac
             );
         })
         .await;
+}
+
+/// The relay refuses an upstream that dials a socket: it relays TCP to the
+/// URL's host, so a client built from a socket upstream would bypass it.
+#[tokio::test]
+#[should_panic(expected = "these tests relay TCP to the URL's host")]
+async fn the_relay_refuses_an_upstream_that_dials_a_socket() {
+    let socket = connect_options("postgres://u@h/db?host=/tmp/pg").expect("a socket host");
+    let _ = Relay::start(socket, Fault::None).await;
+}
+
+/// The relay refuses an upstream that carries a `hostaddr`. From sqlx 0.9.1
+/// that is what the options dial, while the relay dials the host
+/// (`db.example` here, not the database at `127.0.0.1`), and a client
+/// pointed at the relay with `.host()` keeps the `hostaddr`, so another
+/// value would take it around the relay.
+#[tokio::test]
+#[should_panic(expected = "these tests relay TCP to the URL's host")]
+async fn the_relay_refuses_an_upstream_that_dials_a_hostaddr() {
+    let upstream = connect_options("postgres://u@h/db?host=db.example&hostaddr=127.0.0.1")
+        .expect("a host and a hostaddr");
+    let _ = Relay::start(upstream, Fault::None).await;
+}
+
+/// Any `hostaddr` is refused, even one naming the host itself, which would
+/// happen to reach the relay: the relay does not judge the value.
+#[tokio::test]
+#[should_panic(expected = "these tests relay TCP to the URL's host")]
+async fn the_relay_refuses_a_hostaddr_equal_to_the_host() {
+    let upstream = connect_options("postgres://u@h/db?host=127.0.0.1&hostaddr=127.0.0.1")
+        .expect("a host and a hostaddr");
+    let _ = Relay::start(upstream, Fault::None).await;
 }

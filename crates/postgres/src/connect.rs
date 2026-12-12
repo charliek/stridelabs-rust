@@ -262,6 +262,13 @@ const ENVIRONMENT_FIELDS: [(&str, &str); 7] = [
 /// themselves. (A real process environment cannot hold a NUL, each entry
 /// being a C string; they are checked for completeness.)
 ///
+/// **`PGHOSTADDR`.** At sqlx 0.9.1 a `PGHOSTADDR` in the environment redirects
+/// a URL that names a host (the address is dialled, the URL's host is still
+/// the name TLS checks under `verify-full` and sends as SNI); an explicit
+/// `?hostaddr=` overrides it, a socket wins over both, and a value that is not
+/// an IP address is ignored. At 0.9.0 the URL's host won. Read what is dialled with
+/// [`dialled`](crate::dialled), not `get_host()`.
+///
 /// **Never log what it returns**: sqlx's derived `Debug` of
 /// `PgConnectOptions` prints the password.
 ///
@@ -577,7 +584,13 @@ mod tests {
              &dbname=other&user=v&password=w&application_name=svc&options=-c%20a%3Db",
         )
         .unwrap_or_else(|refusal| panic!("refused: {refusal}"));
-        assert_eq!(options.get_host(), "192.0.2.7");
+        // sqlx 0.9.1 keeps `hostaddr` apart: the host stays the SNI name, and
+        // the `hostaddr` is what is dialled.
+        assert_eq!(options.get_host(), "db2.example.com");
+        assert_eq!(
+            crate::dialled(&options),
+            crate::Dialled::Ip(IpAddr::from([192, 0, 2, 7]))
+        );
         assert_eq!(options.get_port(), 5433);
         assert_eq!(options.get_database(), Some("other"));
         assert_eq!(options.get_username(), "v");

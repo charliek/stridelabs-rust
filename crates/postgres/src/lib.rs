@@ -14,6 +14,7 @@
 //! | Item | |
 //! |---|---|
 //! | [`connect_options`] | a URL checked, then parsed into sqlx's options: a query-parameter allow-list, no `search_path`, no NUL byte, no password file; refusals ([`UrlRefusal`]) never print a value |
+//! | [`dialled`] | the address options dial ([`Dialled`]: a socket, an IP, a name), for a check about where a connection goes; `hostaddr` included |
 //! | [`error_summary`] | a `sqlx::Error` as its SQLSTATE and a fixed description, or a fixed class name |
 //! | [`lazy_pool`] | a pool built from checked options with [`PoolSettings`], without connecting |
 //! | [`neon_pooler`] | whether options reach Neon's pooled endpoint ([`PoolerRef`]); [`neon_pooler_url`] also reads the URL's undialled hosts, for a refusal |
@@ -36,6 +37,7 @@
 //! the crate README for why this crate names none).
 
 mod connect;
+mod dialled;
 #[cfg(feature = "guard")]
 mod guard;
 mod pool;
@@ -43,6 +45,7 @@ mod pooler;
 mod summary;
 
 pub use connect::{connect_options, UrlRefusal, IGNORED_URL_PARAMETERS, SUPPORTED_URL_PARAMETERS};
+pub use dialled::{dialled, Dialled};
 #[cfg(feature = "guard")]
 pub use guard::{
     BeginGuard, GuardedConnection, GuardedPool, TxBounds, DEFAULT_PROBE_TIMEOUT, DEFAULT_WINDOW,

@@ -83,6 +83,13 @@ tokio = { workspace = true, optional = true, features = ["rt", "time"] }
 futures-util = { workspace = true, optional = true }
 
 [dev-dependencies]
+# The tests assert sqlx 0.9.1's behaviour: `hostaddr` kept apart from the
+# host (`dialled`, `neon_pooler`, the guard suite's relay refusing a
+# `hostaddr`), and sqlx's own `begin` leaving no transaction when cut (the
+# guard suite's canary). So the tests floor sqlx at 0.9.1 and cannot resolve
+# to a version where they are wrong. Dev only: a consumer keeps the `"0.9"`
+# requirement above, and the crate itself works on 0.9.0.
+sqlx = { version = "0.9.1", default-features = false }
 # `require_postgres`, the fail-loud probe for the live suite. Its `postgres`
 # feature is switched on by `live-tests` above, never here: dev-dependency
 # features unify into every `cargo test --workspace`, and that lane must need

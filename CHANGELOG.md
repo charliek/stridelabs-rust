@@ -11,13 +11,91 @@ for a consumer's pin.
 
 ## [Unreleased]
 
+### sqlx 0.9.1: host checks and begin-guard controls (read before taking it)
+
+This release's lock moves to sqlx 0.9.1. The crates still require
+`sqlx = "0.9"`, so a consumer's own lock decides, and any refresh of it (a
+Dependabot run) can take 0.9.1. When it does, two things change:
+
+- **`get_host()` no longer names the dialled address.** sqlx-postgres 0.9.1
+  keeps `hostaddr` as a field of its own: `?hostaddr=` no longer overwrites
+  the host, and a `PGHOSTADDR` in the environment now redirects a URL that
+  names a host (at 0.9.0 the URL's host won). `get_host()` keeps naming the
+  host, and nothing returns the `hostaddr`. So a hermetic or loopback guard
+  that reads `get_host()` can be passed by a `hostaddr` or `PGHOSTADDR` that
+  dials elsewhere (`localhost/db?hostaddr=192.0.2.1` passes and dials
+  192.0.2.1). tapper's `tapper-rs/src/hermetic.rs` and lumen's
+  `lumen-rs/src/hermetic.rs` read it that way. **Such an app should stay on
+  sqlx 0.9.0 (hold the bump, or pin `=0.9.0`) until its guard reads
+  `stridelabs_postgres::dialled()`.** A test relay that dials `get_host()`
+  and points its client at itself with `.host()` is bypassed the same way, as
+  the client keeps a `hostaddr`: refuse one, as this release's guard-suite
+  relay does.
+- **Begin-guard tests that use sqlx's own `begin` as a negative control
+  flip.** sqlx 0.9.1 fixed the cut-`BEGIN` bug: it raises the transaction
+  depth before it awaits the `BEGIN`'s answer, so a `BEGIN` cut in the window,
+  or answered with an error after the server entered the transaction, queues
+  its `ROLLBACK` (one answered idle with no error, `BeginFailed`, still
+  queues nothing).
+  A control that expects sqlx's own `begin` to leave the connection inside a
+  transaction now fails. Rebuild it as this release's guard suite was
+  (`crates/postgres/tests/guard.rs`): the control is a `begin` that sends its
+  `ROLLBACK` only once the `BEGIN`'s answer is read (0.9.0's bug, reproduced),
+  cut in a proven window (the caller cancelled, the answer still held) and
+  completed successfully beside it, plus a canary that sqlx's own `begin` leaves
+  nothing. The guard is unchanged and still bounds what sqlx does not (the
+  crate README's "sqlx 0.9.1 and the guard").
+
+### Added
+
+- `stridelabs-postgres`: **`dialled(&PgConnectOptions) -> Dialled`** and
+  `#[non_exhaustive] enum Dialled { Socket(PathBuf), Ip(IpAddr), Name(String) }`:
+  the address sqlx dials (a socket, else the `hostaddr`, else the host, an IP
+  unbracketed), read correctly on sqlx 0.9.0 and 0.9.1. A check about where a
+  connection goes (a loopback guard, a local-only rule, a relay's upstream)
+  reads this; one about whom it talks to (Neon pooler detection, TLS) reads
+  the host.
+
 ### Changed
 
+- `stridelabs-postgres`: docs only. `neon_pooler` deliberately reads the SNI
+  host (the name sent as SNI, which Neon routes on, and checked by TLS under
+  `verify-full`), not the dialled address, and
+  `connect_options` notes that at sqlx 0.9.1 a `PGHOSTADDR` redirects a URL
+  that names a host. The test relay of the guard suite refuses an upstream
+  that dials a socket (and, from sqlx 0.9.1, a `hostaddr`).
+- **`Cargo.lock` moves to sqlx 0.9.1** (sqlx-core, -macros, -macros-core,
+  -mysql, -postgres and -sqlite with it) and libsqlite3-sys 0.37.0 → 0.40.0.
+  The resolve also adds libredox 0.1.25, objc2-core-foundation 0.3.2 and
+  objc2-system-configuration 0.3.2 (whoami's `std` feature, which
+  sqlx-postgres 0.9.1 turns on) and drops sha2 0.10.9. Requirements stay
+  `"0.9"`; `stridelabs-postgres`'s tests floor sqlx at 0.9.1 (a
+  dev-dependency), since they assert its behaviour: the `hostaddr` kept apart
+  from the host (`connect_options`, `dialled()`, a pooler host behind a
+  `hostaddr` detected by `neon_pooler` and `neon_pooler_url`, the relay's
+  refusal) and the rebuilt cut-`BEGIN` controls (above). The guard's docs say
+  0.9.1 fixed the hole its cancel-safety covers, and why the guard stays.
 - `scripts/downstream-check.sh`: slaudio's workspace directory is resolved per
   ref, `backend/` when the ref has `backend/Cargo.toml` (slaudio renamed it from
   `backend-rs/`), otherwise `backend-rs/`, so a `DOWNSTREAM_SLAUDIO_REF` from
   before the rename keeps working. The tz and Restate `ref_has` probes use the
   resolved directory. The slauth consumer is unchanged (`backend-rs/`).
+
+### Fixed
+
+- `stridelabs-testing`: `require_local_url` (and `require_local_url_hinted`)
+  refuses a non-loopback (or non-IP) `PGHOSTADDR` for a postgres URL. libpq
+  has always honoured `PGHOSTADDR` for a URI without `hostaddr`, and sqlx does
+  from 0.9.1, so a `localhost` URL it passed could dial elsewhere. The message
+  names `PGHOSTADDR` and not its value. Ships without a feature flag, as a fix
+  to the guard's stated contract.
+
+### Security
+
+- **RUSTSEC-2026-0459 is fixed in the lock**: sqlx-sqlite 0.9.1 allows
+  libsqlite3-sys 0.40.0 (C SQLite CVE-2026-119375, fixed from 0.39.0), so
+  the ignore is gone from CI's `cargo audit` step and from `deny.toml`. It
+  was lock-only: nothing here enables sqlx's `sqlite` feature. Closes #65.
 
 ## [0.11.2] - 2026-11-11
 

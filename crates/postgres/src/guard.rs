@@ -2,8 +2,8 @@
 //! transactions begin with a bounded, cancel-safe `BEGIN`, and whose released
 //! connections are probed while a `BEGIN` given up on may still be answered.
 //!
-//! **Why `PgPool::begin` is not enough.** In sqlx 0.9 a `BEGIN` cut off after
-//! the server received it, but before its answer arrived, hands the
+//! **Why `PgPool::begin` is not enough.** In sqlx 0.9.0 a `BEGIN` cut off
+//! after the server received it, but before its answer arrived, hands the
 //! connection back to the pool INSIDE the transaction. The connection's
 //! transaction depth is raised only once the answer is read
 //! (`sqlx-postgres/src/transaction.rs`), a dropped transaction queues its
@@ -11,8 +11,15 @@
 //! just drains the late answer. The next borrower's "autocommit" statements
 //! then silently join a transaction nobody commits. A client hanging up while
 //! a handler awaits `pool.begin()`, or a timeout around one, is exactly that
-//! cut. And a `BEGIN` the peer never answers keeps its slot for as long as
-//! the peer stays silent.
+//! cut. sqlx 0.9.1 fixed that hole (it raises the depth before it awaits the
+//! answer, so a cut `BEGIN`, or one answered with an error, queues its
+//! `ROLLBACK`; one answered idle with no error, `BeginFailed`, still queues
+//! nothing, and only the probe ends a transaction the peer misreported).
+//! The guard stays: a consumer may still resolve 0.9.0 (the crate requires
+//! `"0.9"`), and on either version sqlx bounds nothing: a `BEGIN` the peer
+//! never answers keeps its slot for as long as the peer stays silent, and
+//! the `SET LOCAL` bounds are the guard's. The README's "sqlx 0.9.1 and the
+//! guard" says what each part still does.
 //!
 //! **What the guard does instead** ([`GuardedConnection::begin`]):
 //! - the `BEGIN`, and the transaction's `SET LOCAL` bounds after it
@@ -23,9 +30,10 @@
 //! - each of the two is bounded by [`BeginGuard::begin_timeout`]. Giving up
 //!   on one cannot mean simply dropping sqlx's future: sqlx 0.9 never gives
 //!   the connection back mid-`BEGIN`, so dropping the future releases it to
-//!   the pool, and a late answer would put it back inside the transaction. So
-//!   the task opens THIS pool's quarantine window FIRST, then drops the
-//!   future;
+//!   the pool, where on 0.9.0 a late answer would put it back inside the
+//!   transaction, and on either version the release's `ping` waits on a
+//!   silent peer. So the task opens THIS pool's quarantine window FIRST, then
+//!   drops the future;
 //! - while the window is open, every connection released to the pool is
 //!   probed with a bounded `ROLLBACK` ([`BeginGuard::probe_timeout`]): it
 //!   ends a late answer's transaction, or, when the connection cannot answer,
@@ -988,14 +996,15 @@ mod tests {
 
     /// **U7.** `lazy` does no I/O (nothing listens on port 1) and its
     /// settings reach sqlx's pool options. `sibling` keeps the parent's
-    /// options (`None`), or changes only `application_name`; it carries the
-    /// parent's guard, and each pool has its own window: one opened leaves
-    /// the other closed. `Debug` never prints the URL's password.
+    /// options (`None`, the `hostaddr` it dials included), or changes only
+    /// `application_name`; it carries the parent's guard, and each pool has
+    /// its own window: one opened leaves the other closed. `Debug` never
+    /// prints the URL's password.
     #[tokio::test]
     async fn a_guarded_pool_is_built_without_io_with_its_settings() {
         const CANARY: &str = "guarded-pool-canary";
         let options = crate::connect_options(&format!(
-            "postgres://app:{CANARY}@127.0.0.1:1/db?application_name=parent"
+            "postgres://app:{CANARY}@127.0.0.1:1/db?application_name=parent&hostaddr=127.0.0.2"
         ))
         .expect("a usable URL");
         let guard = BeginGuard::new(seconds(5)).with_window(seconds(7));
@@ -1028,6 +1037,12 @@ mod tests {
             let (theirs, ours) = (sibling.connect_options(), parent.connect_options());
             assert_eq!(theirs.get_application_name(), Some(name));
             assert_eq!(theirs.get_host(), ours.get_host());
+            // The `hostaddr` too, which `get_host()` does not show (sqlx 0.9.1).
+            assert_eq!(
+                crate::dialled(&theirs),
+                crate::Dialled::Ip(std::net::IpAddr::from([127, 0, 0, 2]))
+            );
+            assert_eq!(crate::dialled(&theirs), crate::dialled(&ours));
             assert_eq!(theirs.get_port(), ours.get_port());
             assert_eq!(theirs.get_username(), ours.get_username());
             assert_eq!(theirs.get_database(), ours.get_database());

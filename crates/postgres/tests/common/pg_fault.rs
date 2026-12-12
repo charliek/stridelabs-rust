@@ -20,7 +20,9 @@
 //!
 //! **Faults** ([`Fault`]) are armed once, for the first `BEGIN` on any
 //! connection, and counted when applied ([`Relay::fired`]), so a test that
-//! asserts `fired() == 1` fails if its fault silently stopped matching.
+//! asserts `fired() == 1` fails if its fault silently stopped matching. A
+//! held answer is known to be held ([`Relay::answer_held`]) until the relay
+//! actually forwards it, so a test can prove its cut landed in the window.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -28,6 +30,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use sqlx::postgres::{PgConnectOptions, PgSslMode};
+use sqlx::ConnectOptions as _;
+use stridelabs_postgres::Dialled;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::AbortHandle;
@@ -71,6 +75,10 @@ struct Shared {
     fired_at: Mutex<Option<Instant>>,
     released: AtomicBool,
     release: tokio::sync::Notify,
+    /// Whether the connection a fault fired on has forwarded anything to its
+    /// client since (the server's bytes, or the synthesised answer): set by
+    /// the forwarding itself, just before it writes.
+    answered: AtomicBool,
     /// `(application_name, statement)`, in the order carried.
     statements: Mutex<Vec<(String, String)>>,
     /// `(application_name, backend pid)`, one per connection.
@@ -102,10 +110,45 @@ impl Shared {
     }
 }
 
+/// Whether a client pointed at the relay with `.host(..).port(..)` could still
+/// go elsewhere: a socket wins over both, and from sqlx 0.9.1 `.host()` leaves
+/// a `hostaddr` in place, so any `hostaddr` (even one equal to the host) would
+/// be dialled on the relay's port. The `hostaddr` is read from a sanitised
+/// clone's URL, as `dialled` does, so nothing the caller wrote is formatted.
+fn dials_elsewhere(options: &PgConnectOptions) -> bool {
+    if matches!(stridelabs_postgres::dialled(options), Dialled::Socket(_)) {
+        return true;
+    }
+    options
+        .clone()
+        .username("u")
+        .password("")
+        .host("h")
+        .database("d")
+        .ssl_root_cert("r")
+        .ssl_client_cert("c")
+        .ssl_client_key("k")
+        .to_url_lossy()
+        .query_pairs()
+        .any(|(key, _)| key == "hostaddr")
+}
+
 impl Relay {
     /// A relay on an ephemeral loopback port to `upstream`'s host and port,
     /// applying `fault`.
+    ///
+    /// # Panics
+    ///
+    /// On an upstream that carries a socket or a `hostaddr` (from the URL or
+    /// `PGHOSTADDR`): the relay dials the host over TCP, so either would let
+    /// a client reach the database without it. The message never carries the
+    /// URL.
     pub async fn start(upstream: PgConnectOptions, fault: Fault) -> Relay {
+        assert!(
+            !dials_elsewhere(&upstream),
+            "these tests relay TCP to the URL's host; drop `hostaddr` and a socket `host=` from \
+             DATABASE_URL and unset PGHOSTADDR and a socket PGHOST"
+        );
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind a relay port");
@@ -117,6 +160,7 @@ impl Relay {
             fired_at: Mutex::new(None),
             released: AtomicBool::new(false),
             release: tokio::sync::Notify::new(),
+            answered: AtomicBool::new(false),
             statements: Mutex::new(Vec::new()),
             pids: Mutex::new(Vec::new()),
             tasks: Mutex::new(Vec::new()),
@@ -166,6 +210,17 @@ impl Relay {
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
         lock(&self.shared.fired_at).expect("set as it fired")
+    }
+
+    /// Whether the fault has fired and its connection's client has had no
+    /// answer since: nothing has been forwarded to it after the fault fired.
+    /// Every fault counts: `AnswerBeginWithError`'s synthesised answer is
+    /// marked answered just before it is written, like a released hold, so
+    /// this is never true once the client has an answer. Read at a cut, it
+    /// proves the cut landed in the window (the server has the `BEGIN`, the
+    /// client not its answer).
+    pub fn answer_held(&self) -> bool {
+        self.fired() == 1 && !self.shared.answered.load(Ordering::SeqCst)
     }
 
     /// Let a held answer through, and every later one.
@@ -240,6 +295,8 @@ async fn relay(client: TcpStream, upstream: String, shared: Arc<Shared>) {
     let mut frontend = Frontend::default();
     let mut backend = Backend::default();
     let mut stage = Stage::Faithful;
+    // Whether the fault fired on THIS connection (its answers are watched).
+    let mut fired_here = false;
     let mut from_client = vec![0_u8; 64 * 1024];
     let mut from_server = vec![0_u8; 64 * 1024];
     loop {
@@ -269,6 +326,7 @@ async fn relay(client: TcpStream, upstream: String, shared: Arc<Shared>) {
                     if let Some(next) = next {
                         stage = next;
                         if next == Stage::Holding {
+                            fired_here = true;
                             shared.fire();
                         }
                     }
@@ -286,11 +344,19 @@ async fn relay(client: TcpStream, upstream: String, shared: Arc<Shared>) {
                         if message[0] == b'Z' {
                             forward.extend_from_slice(&begin_failed());
                             stage = Stage::Faithful;
+                            // The synthesised answer goes out in this very
+                            // write, which marks it answered first.
+                            fired_here = true;
                             shared.fire();
                         }
                         continue;
                     }
                     forward.extend_from_slice(&message);
+                }
+                // Before the write: while `answer_held` reads true, not a
+                // byte of the answer can have reached the client.
+                if fired_here && !forward.is_empty() {
+                    shared.answered.store(true, Ordering::SeqCst);
                 }
                 if client_write.write_all(&forward).await.is_err() {
                     return;

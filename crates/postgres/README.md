@@ -64,6 +64,7 @@ if let Some(pool) = &pool {
 | `connect_options(url) -> Result<PgConnectOptions, UrlRefusal>` | The URL checked, then parsed by sqlx: a query-parameter allow-list, no `search_path`, no NUL byte, no password file (below). |
 | `UrlRefusal` | `NotAUrl`, `Scheme`, `UnsupportedParameters { named, unnamed }`, `InvalidValue`, `Unparseable`, `SearchPath`, `NulByte`. `#[non_exhaustive]`; its text never carries a value. |
 | `SUPPORTED_URL_PARAMETERS`, `IGNORED_URL_PARAMETERS` | The lists the allow-list is made of. |
+| `dialled(&PgConnectOptions) -> Dialled` | The address the options dial: `Socket(path)`, `Ip(addr)` (a `hostaddr`, else an IP host, unbracketed) or `Name(host)`. A check about where a connection goes (a loopback guard, a local-only rule, a relay's upstream) reads this; one about whom it talks to (`neon_pooler`, TLS) reads the host. `#[non_exhaustive]`. |
 | `error_summary(&sqlx::Error) -> ErrorSummary` | `database error SQLSTATE 23505 (unique violation)`, `I/O error (ConnectionRefused)`, `protocol error`, …: a SQLSTATE and a fixed description, or a fixed class name. Its `Debug` is its `Display`. |
 | `lazy_pool(options, PoolSettings) -> PgPool` | The pool, built without connecting (inside a Tokio runtime). |
 | `PoolSettings` | `max_connections`, `acquire_timeout`, `idle_timeout`, `max_lifetime`, `test_before_acquire`; defaults are sqlx 0.9's own, pinned. `pool_options()` hands sqlx's `PgPoolOptions` to a consumer that needs more (an `after_connect` hook). |
@@ -117,15 +118,17 @@ normalisers do) before calling `connect_options`. Its `sslmode=require` and
 
 ## The begin guard (feature `guard`)
 
-**Why `pool.begin()` is not enough.** In sqlx 0.9 a `BEGIN` cut off after
+**Why `pool.begin()` is not enough.** In sqlx 0.9.0 a `BEGIN` cut off after
 the server received it, but before its answer arrived, hands the connection
 back to the pool INSIDE the transaction: the transaction depth is raised only
 once the answer is read, a dropped transaction queues its `ROLLBACK` only at
 a depth above zero, and the pool's release `ping` just drains the late
 answer. The next borrower's "autocommit" statements then join a transaction
 nobody commits. A client hanging up while a handler awaits `pool.begin()`, or
-a timeout around one, is that cut. And a `BEGIN` the peer never answers holds
-its slot for as long as the peer stays silent.
+a timeout around one, is that cut. **sqlx 0.9.1 fixed that hole**; the guard
+stays, for what sqlx still does not do and for consumers still on 0.9.0
+("sqlx 0.9.1 and the guard", below). And on either version a `BEGIN` the
+peer never answers holds its slot for as long as the peer stays silent.
 
 ```rust,no_run
 use std::time::Duration;
@@ -196,8 +199,10 @@ Errors stay `sqlx::Error`, rendered by `error_summary` like any other:
   queues the `ROLLBACK` that the release's `ping` flushes.
 - **Each is bounded by `begin_timeout`.** Giving up cannot mean simply
   dropping sqlx's future: sqlx 0.9 never gives the connection back
-  mid-`BEGIN`, so the drop releases it to the pool, and a late answer would
-  put it back inside the transaction. So on a timeout, an error or a caught
+  mid-`BEGIN`, so the drop releases it to the pool, where on 0.9.0 a late
+  answer would put it back inside the transaction (0.9.1 queues a `ROLLBACK`
+  behind it), and on either version the release's `ping` waits on a silent
+  peer. So on a timeout, an error or a caught
   panic, the task opens THIS pool's **quarantine window** first and only then
   drops the future (or the transaction). A `SET LOCAL` the server refuses
   opens nothing: the peer answered, and the transaction is dropped at depth
@@ -243,6 +248,34 @@ entry point above, raw `BEGIN`/`START TRANSACTION` literals, `PoolConnection<`,
 `lazy_pool`, `.set_connect_options(`, `.options().clone()`, and the two
 `test-support` seams; give the scan a negative fixture per rule.
 
+### sqlx 0.9.1 and the guard
+
+sqlx 0.9.1 (`sqlx-postgres/src/transaction.rs`) raises the transaction depth
+BEFORE it awaits the `BEGIN`'s answer, and unwinds it when the `BEGIN` did
+not take. So sqlx's own `begin`, cut in the window or answered with an error
+after the server entered the transaction, queues its `ROLLBACK`, and the
+release flushes it: the hole the guard's cancel-safety (the task) closes for
+a cut `BEGIN` is closed upstream too. Not every failure, though: a `BEGIN`
+whose answer says idle with no error (`BeginFailed`) has its depth unwound
+first and queues nothing, so if the peer misreported and the backend is in
+the transaction after all, only the guard's probe ends it. The guard stays,
+because:
+
+- **sqlx bounds nothing.** A `BEGIN` or `SET LOCAL` the peer never answers
+  keeps sqlx's caller waiting, and a dropped one keeps its slot while the
+  release `ping` waits on the silent peer. The guard's `begin_timeout`, the
+  window and the probe's timeout (run by the pool's `after_release` hook on
+  every release while the window is open) give the slot back.
+- **The `SET LOCAL` bounds** (`TxBounds`) are the guard's.
+- **A consumer may still resolve 0.9.0**: the crate requires `sqlx = "0.9"`,
+  and there the cancel-safety is what stands between a cut `BEGIN` and the
+  next borrower.
+
+At 0.9.1 the live suite can no longer show the cancel-safety doing work that
+sqlx would not do, so its controls for a cut or failed `BEGIN` reproduce
+0.9.0's bug on purpose ("Tests", below). The crate's tests floor sqlx at
+0.9.1 (a dev-dependency).
+
 ### Guaranteed, and the residuals
 
 - **The bound (scheduling permitting):** the caller has its answer within
@@ -262,13 +295,19 @@ entry point above, raw `BEGIN`/`START TRANSACTION` literals, `PoolConnection<`,
   a current-thread runtime, nor on the multi-thread runtime while Tokio holds
   it in the worker's LIFO slot; it can when the release goes to the stealable
   run queue, and then goes back unprobed. (The crate's test pins the
-  current-thread case.)
+  current-thread case.) On sqlx 0.9.1 a `BEGIN` answered with an error has
+  already queued its `ROLLBACK` by then, so an unprobed release still ends
+  that transaction; one answered idle with no error (`BeginFailed`) has not
+  (0.9.1 unwinds the depth before returning it), so the residual is narrowed
+  at 0.9.1, not gone.
 - **Residual 2, release order.** The owed probes count RELEASES, not
   connections: if the process pauses past the deadline and hot connections'
   releases run before the abandoned one, they spend the probes, and the late
   answer's connection goes back inside its transaction. The deadline is the
   real guarantee; the owed probes only narrow the paused-process case, and
-  assume Tokio runs queued releases roughly in arrival order.
+  assume Tokio runs queued releases roughly in arrival order. On sqlx 0.9.1
+  the dropped `BEGIN` has queued its `ROLLBACK` behind the late answer, so
+  the transaction ends even unprobed: the residual is 0.9.0's.
 - **Residual 3, the silent peer.** Once a connection is handed back to
   sqlx, its disposal is sqlx's, and unbounded: over TLS, `close_hard`'s
   shutdown flush can wait on the peer; after a probe that succeeds, sqlx's
@@ -296,8 +335,8 @@ entry point above, raw `BEGIN`/`START TRANSACTION` literals, `PoolConnection<`,
 - **sqlx's `Transaction::begin` is `#[doc(hidden)]`.** The guard calls it
   (it is what `Pool::begin` calls once its checkout returns), for a
   `Transaction<'static, _>` that owns its pooled connection. The workspace
-  requires `sqlx = "0.9"`; a sqlx bump re-runs the guard's live suite (CI's
-  all-features lane).
+  requires `sqlx = "0.9"` (its lock and the crate's tests are on 0.9.1); a
+  sqlx bump re-runs the guard's live suite (CI's all-features lane).
 - `lazy` and `sibling` must be called inside a Tokio runtime.
 
 ### Tracing
@@ -396,4 +435,11 @@ it with a synthesised error after the server entered the transaction, or
 holds the answer to the statement after it: a `BEGIN` cut off, never
 answered, answered late or failed, a bounds statement never answered or
 refused, two sibling pools, and the window's own rules, each against its
-control (the same fault without the guard).
+control (the same fault without the guard). For a cut or failed `BEGIN` the
+control is a `begin` cleaned up only after its answer, not sqlx's own (which
+since 0.9.1 leaves nothing, and would pass the control for the wrong
+reason): cut in the window (or its `BEGIN` answered with an error) it leaves
+the transaction, completed successfully it leaves nothing, and every cut is proven to land in the window (the caller
+cancelled, the relay still holding the answer). A canary,
+`sqlx_own_begin_leaves_no_transaction_since_0_9_1`, fails if sqlx's own
+`begin` ever leaves one again.
