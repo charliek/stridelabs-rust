@@ -34,16 +34,19 @@ skill lives in.
 
 This workspace's Rust toolchain is mise-managed, not a bare PATH install
 (`CLAUDE.md`: "Reach Cargo through mise: `mise exec -- cargo …`"). `mise
-exec` resolves its toolchain pin from a `.mise.toml` in the **current**
-directory (or an ancestor) — running it from somewhere with no `.mise.toml`
-above it does not fall back to `stridelabs-rust`'s pin just because that
-checkout happens to be a sibling directory. Give the new service its own
-pin, matching `stridelabs-rust`'s (Step 1 lists this file):
+exec` resolves its toolchain pin from the **current** directory (or an
+ancestor) — running it from somewhere with no pin above it does not fall
+back to `stridelabs-rust`'s just because that checkout happens to be a
+sibling directory. The pin itself is the new service's `rust-toolchain.toml`
+(Step 1 lists it), matching `stridelabs-rust`'s; a `.mise.toml` beside it
+tells mise to read the version from there instead of pinning its own (a
+mise `rust = "X"` exports `RUSTUP_TOOLCHAIN` and silently overrides the
+file):
 
 ```toml
 # .mise.toml, at the new service's root
-[tools]
-rust = "1.97.1"
+[settings]
+idiomatic_version_file_enable_tools = ["rust"]
 ```
 
 Run `mise trust` once from the new service's directory before the first
@@ -207,7 +210,7 @@ step in the first CI run.
 name = "pingd"                # replace with the service's real name throughout
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.97"
+rust-version = "1.100"
 
 [lib]
 name = "pingd"

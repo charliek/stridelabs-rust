@@ -18,8 +18,6 @@ use std::time::{Duration, Instant};
 
 use wiremock::{MockServer, ResponseTemplate};
 
-use futures_util::future::FutureExt as _;
-
 use super::*;
 use crate::mock_issuer::{
     issuer, issuer_then, jwks_body, jwks_url_of, primary_body, primary_issuer, requests,

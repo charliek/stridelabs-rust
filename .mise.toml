@@ -1,2 +1,5 @@
-[tools]
-rust = "1.97.1"
+# The Rust version lives in rust-toolchain.toml alone: this makes mise read it
+# from there rather than pin its own (a mise `rust = "X"` would export
+# RUSTUP_TOOLCHAIN and override the file).
+[settings]
+idiomatic_version_file_enable_tools = ["rust"]

@@ -624,7 +624,8 @@ async fn every_failure_is_a_tool_error_with_one_audit_line() {
             json!({}),
             "Internal server error.",
             "internal",
-            "std::io::error::Error",
+            // As `type_name` spells it (`core::io::error::Error` since Rust 1.100).
+            std::any::type_name::<std::io::Error>(),
             tracing::Level::ERROR,
         ),
         (

@@ -76,7 +76,8 @@ jobs:
           fetch-depth: 0
 
       # v2 enforces warning-free builds with CARGO_BUILD_WARNINGS=deny (cargo's
-      # `build.warnings`, needs cargo >= 1.97; the pinned 1.97.1 qualifies),
+      # `build.warnings`, needs cargo >= 1.97; the pinned 1.100.1 and the
+      # MSRV toolchain below both qualify),
       # replacing v1's implicit RUSTFLAGS="-D warnings". Stated here rather
       # than left to the action's default. Unlike RUSTFLAGS it also fails on
       # rustdoc warnings, so the Doc lane below is gated too.
@@ -87,6 +88,19 @@ jobs:
 
       - name: Format
         run: cargo fmt --all -- --check
+
+      # The MSRV is a floor below the pinned toolchain (README, "MSRV
+      # policy"), so build what a consumer compiles (every crate's library,
+      # all features) with exactly `rust-version`, read from Cargo.toml. A
+      # use of anything newer than the floor fails here, not in a consumer.
+      - name: MSRV (cargo check with rust-version's toolchain)
+        run: |
+          set -euo pipefail
+          msrv="$(sed -nE 's/^rust-version[[:space:]]*=[[:space:]]*"([0-9]+\.[0-9]+)(\.[0-9]+)?".*/\1/p' Cargo.toml)"
+          [ -n "$msrv" ] || { echo "::error::no rust-version in Cargo.toml"; exit 1; }
+          rustup toolchain install "$msrv" --profile minimal --no-self-update
+          cargo "+$msrv" --version
+          cargo "+$msrv" check --workspace --all-features --locked
 
       - name: Clippy (all targets, all features)
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings

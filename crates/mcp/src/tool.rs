@@ -526,7 +526,10 @@ mod tests {
         assert_eq!(
             error,
             ToolError::Internal {
-                error_class: "std::io::error::Error"
+                // `type_name`'s spelling of the type, whatever the toolchain:
+                // `std::io::error::Error` until Rust 1.100 moved the type into
+                // `core`, `core::io::error::Error` since.
+                error_class: std::any::type_name::<std::io::Error>()
             }
         );
         assert_eq!(error.to_string(), INTERNAL);

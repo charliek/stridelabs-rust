@@ -11,6 +11,47 @@ for a consumer's pin.
 
 ## [Unreleased]
 
+### Rust 1.100.1 (what a consumer does when taking this release)
+
+This release moves the pinned toolchain from 1.97.1 to **1.100.1**, the
+current stable. It's a minor version because every app is expected to move to
+it together. No crate's API or behaviour changes.
+
+- **The MSRV stays at 1.97.** A consumer still on 1.97.1 can take this tag
+  without changing its toolchain. The floor is now checked: CI's new `MSRV`
+  step builds every crate's library, all features, with 1.97 itself. The
+  README's MSRV policy now says the pin may run ahead of `rust-version`, and
+  raising the floor is a decision of its own (until now, the floor moved with
+  the pin's minor).
+- **Moving an app to 1.100.1:** set `rust-toolchain.toml` to 1.100.1, along
+  with every other place the app writes the version (`.mise.toml`, a CI
+  workflow's `toolchain:` input, a Dockerfile's `FROM rust:1.100.1-…`). Then
+  run clippy with `-D warnings`. Two lints fired here that an app may also hit:
+  - `fetch_update` on the atomics is deprecated, renamed `try_update`. The new
+    name is already stable on 1.97, so the rename is safe at either toolchain.
+  - `clippy::result_large_err` now fires at a lower size: two test-harness
+    functions in `stridelabs-voice` got an `allow`.
+
+  1.100 also reports an import as unused when a glob already brings it in
+  (`use super::*` carrying a parent's `use … as _`).
+- **`stridelabs-mcp`: an `io::Error`'s `error_class` reads
+  `core::io::error::Error` on Rust 1.100 or later** (it was
+  `std::io::error::Error`). Rust 1.100 moved `std::io::Error` into `core`.
+  `ToolError::internal` records `std::any::type_name`, so the audit line's
+  `error_class` follows the compiler the app is built with, not this release.
+  Update any test, log query or alert that matches the old string. The crate's
+  own tests now compare against `type_name::<std::io::Error>()`.
+- **rustdoc JSON is format 61 from 1.99 on** (1.97.1 wrote 57). A tool that
+  reads it has to understand 61: cargo-semver-checks 0.51.0, pinned in CI
+  here, does, and checks every crate against v0.11.3 at 1.100.1.
+- **A single place for the version.** `rust-toolchain.toml` is the only file
+  here that names it. `.mise.toml` no longer pins `rust = "…"`: it sets
+  `idiomatic_version_file_enable_tools = ["rust"]`, so mise reads the file.
+  A mise `rust = "X"` exports `RUSTUP_TOOLCHAIN`, which silently overrides
+  `rust-toolchain.toml` whenever the two disagree. CI already installed the
+  file's version (`setup-rust-toolchain` with no `toolchain:` input). The
+  `start-a-stridelabs-service` skill scaffolds new services the same way.
+
 ## [0.11.3] - 2026-12-11
 
 ### sqlx 0.9.1: host checks and begin-guard controls (read before taking it)

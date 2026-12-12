@@ -81,8 +81,13 @@ must never be what holds an app's work back.
 
 ## Toolchain
 
-- Rust is pinned to **1.97.1** via both `.mise.toml` and `rust-toolchain.toml`.
-  Reach Cargo through mise: `mise exec -- cargo …` (or `mise exec -- make …`).
+- Rust is pinned to **1.100.1** in `rust-toolchain.toml`, the one place the
+  version is written: `.mise.toml` makes mise read it from there, and CI's
+  `setup-rust-toolchain` steps take no `toolchain:` input, so they install the
+  file's. Reach Cargo through mise: `mise exec -- cargo …` (or
+  `mise exec -- make …`).
+- The MSRV (`rust-version`, 1.97) is a floor below the pin, checked by CI's
+  `MSRV` step with that toolchain (see the README's MSRV policy).
 - `.cargo/config.toml` sets `resolver.incompatible-rust-versions = "fallback"`
   so the dependency graph resolves against the pinned compiler instead of
   grabbing a transitive crate that needs a newer rustc.
