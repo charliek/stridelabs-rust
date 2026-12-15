@@ -1,5 +1,5 @@
 //! The resource-server half of slauth, the StrideLabs auth service: verify the
-//! RS256 access tokens that slauth (Ory Hydra) issues — or, through
+//! RS256 access tokens that slauth issues — or, through
 //! [`Verifier::for_issuer`], another issuer's, under claim rules the consumer
 //! chooses — and hash the personal access tokens a service issues for itself.
 //!
@@ -39,7 +39,11 @@
 //! UUID is a fact about a slauth deployment, not a contract of the token
 //! format; treat it as an opaque OIDC subject.
 //!
-//! The email and subject rules are [`VerifiedIdentity`]'s. A token minted for
+//! The email and subject rules are [`VerifiedIdentity`]'s. **slauth's access
+//! tokens carry `email` only when the grant holds the `email` scope** (from
+//! its plan-032 token release), so [`Verifier::verify_bearer`] refuses every
+//! connector's token, and any other granted without that scope, as
+//! [`AuthError::MissingEmail`]. A token minted for
 //! something else — an MCP access token, say, whose audience is a resource
 //! URL, whose `email` is optional and whose scopes are what matter — goes
 //! through [`Verifier::verify_bearer_claims`] (or the network-free
@@ -115,6 +119,22 @@
 //! # }
 //! ```
 //!
+//! # slauth's RFC 9068 tokens: type, scopes, app name
+//!
+//! Three opt-in pieces for a resource server reading slauth's access tokens,
+//! each off until the consumer turns it on:
+//!
+//! - [`ClaimChecks::with_access_token_type`] (or
+//!   [`Verifier::with_access_token_type`] on a built verifier) requires the
+//!   header's `typ` to be `at+jwt` (RFC 9068 §4), which refuses an ID token
+//!   presented as a bearer token. Its docs say when it is safe to turn on.
+//! - [`ScopeSource::scopes`] reads the granted scopes from `scope` (a string)
+//!   and `scp` (an array), declared as [`ScopeClaim`]s in the consumer's own
+//!   claims type: [`scope`] shows how.
+//! - [`AppName`], given to [`JwksCache::with_app_name`] and
+//!   [`PatValidator::with_app_name`], names the app in each request's
+//!   `User-Agent`, so the issuer's log shows who asked.
+//!
 //! Two deliberate hardenings over the original implementation this crate
 //! replaced, both pinned in the plan this crate was written from:
 //!
@@ -187,10 +207,12 @@
 //! to, not for the `http` types crate that `axum` pulls in. Both names are
 //! unfortunate and both are the ones a reader will look for.
 
+pub mod app_name;
 pub mod config;
 pub mod error;
 pub mod jwks;
 pub mod pat;
+pub mod scope;
 pub mod screen;
 pub mod slauth_pat;
 pub mod verify;
@@ -211,12 +233,14 @@ mod test_support;
 #[cfg(test)]
 mod mock_issuer;
 
+pub use app_name::{AppName, AppNameError, MAX_APP_NAME_BYTES};
 pub use config::SlauthConfig;
 pub use error::{AuthError, UnusableReason};
 pub use jwks::{JwksCache, JWKS_TTL, MIN_REFETCH_INTERVAL};
 // `pat::hash` is deliberately not re-exported here: a bare `hash` at a crate
 // root says nothing about *what* it hashes.
 pub use pat::{GeneratedToken, PatFormat, PatFormatError, MAX_PREFIX_LEN};
+pub use scope::{ScopeClaim, ScopeSource};
 pub use screen::ScreenPolicy;
 pub use slauth_pat::{
     is_slauth_pat, PatValidationError, PatValidator, PAT_VALIDATION_TIMEOUT, SLAUTH_PAT_PREFIX,

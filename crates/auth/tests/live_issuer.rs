@@ -13,15 +13,23 @@
 //! - `STRIDELABS_TEST_ACCESS_TOKEN`: an access token from that issuer;
 //! - `STRIDELABS_TEST_SUBJECT` and `STRIDELABS_TEST_EMAIL`: its `sub` and `email`;
 //! - `STRIDELABS_TEST_ID_TOKEN`: an ID token for the same user, needed only by
-//!   [`id_token_is_refused_as_an_access_token`].
+//!   [`id_token_is_refused_as_an_access_token`] and
+//!   [`access_token_is_typed_and_id_token_is_not`].
+//!
+//! [`access_token_is_typed_and_id_token_is_not`] needs an issuer that types
+//! its access tokens `at+jwt` (RFC 9068): slauth from its plan-032 token
+//! release.
 //!
 //! The tests obtain no token: whoever runs the issuer hands one over.
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
+use serde::Deserialize;
 use serde_json::Value;
 use stridelabs_auth::test_support::{TestClaims, TestKey};
-use stridelabs_auth::{Audience, AuthError, ClaimChecks, SlauthConfig, Verifier};
+use stridelabs_auth::{
+    Audience, AuthError, ClaimChecks, ScopeClaim, ScopeSource, SlauthConfig, Verifier,
+};
 
 struct Harness {
     issuer: String,
@@ -139,12 +147,29 @@ async fn profile_accepts_the_access_token() {
     );
     assert_eq!(claims["sub"], h.subject.as_str(), "sub in {claims}");
     assert_eq!(claims["email"], h.email.as_str(), "email in {claims}");
-    let scp_ok = match &claims["scp"] {
-        Value::String(s) => !s.is_empty(),
-        Value::Array(a) => !a.is_empty(),
-        _ => false,
+    // `scope` (slauth from its plan-032 token release, beside `scp`) or
+    // `scp` alone (before it): either way, scopes this crate reads.
+    let claim = |name: &str| {
+        Option::<ScopeClaim>::deserialize(&claims[name])
+            .unwrap_or_else(|e| panic!("{name} is not a scope claim: {e}"))
     };
-    assert!(scp_ok, "expected a non-empty scp, got {}", claims["scp"]);
+    let scopes = ScopeSource::ScopeThenScp.scopes(claim("scope"), claim("scp"));
+    assert!(
+        !scopes.is_empty(),
+        "expected a non-empty scope or scp, got scope {} and scp {}",
+        claims["scope"],
+        claims["scp"]
+    );
+    // Where both are present, they say the same thing.
+    if !claims["scope"].is_null() && !claims["scp"].is_null() {
+        assert_eq!(
+            ScopeSource::Union.scopes(claim("scope"), None),
+            ScopeSource::Union.scopes(None, claim("scp")),
+            "scope {} and scp {} differ",
+            claims["scope"],
+            claims["scp"]
+        );
+    }
 }
 
 #[tokio::test]
@@ -243,4 +268,44 @@ async fn id_token_is_refused_as_an_access_token() {
         verifier.verify_bearer(&id_token).await,
         "audience is not accepted",
     );
+}
+
+#[tokio::test]
+#[ignore = "needs a live issuer: STRIDELABS_TEST_ISSUER"]
+async fn access_token_is_typed_and_id_token_is_not() {
+    let h = harness();
+    let id_token = h.id_token.clone().unwrap_or_else(|| {
+        panic!("STRIDELABS_TEST_ID_TOKEN is not set: this test needs the user's ID token")
+    });
+    let jwks_uri = h.jwks_uri().await;
+    let typed = h
+        .verifier(&h.issuer, &h.audience, jwks_uri.clone())
+        .with_access_token_type(true);
+    let claims: Value = typed
+        .verify_bearer_claims(&h.access_token)
+        .await
+        .unwrap_or_else(|e| panic!("expected the access token to verify as at+jwt, got {e:?}"));
+    assert_eq!(claims["sub"], h.subject.as_str(), "sub in {claims}");
+
+    // With the audience out of the way (an ID token's names the client), the
+    // type alone refuses the ID token...
+    let any_audience = ClaimChecks::new(h.issuer.clone(), Audience::NotValidated);
+    let typed_any_audience = Verifier::for_issuer(
+        any_audience.clone().with_access_token_type(true),
+        jwks_uri.clone(),
+        None,
+        h.http.clone(),
+    );
+    expect_invalid(
+        typed_any_audience
+            .verify_bearer_claims::<Value>(&id_token)
+            .await,
+        "token type is not accepted",
+    );
+    // ...which, its control, verifies once the type is not required.
+    let untyped_any_audience = Verifier::for_issuer(any_audience, jwks_uri, None, h.http.clone());
+    untyped_any_audience
+        .verify_bearer_claims::<Value>(&id_token)
+        .await
+        .unwrap_or_else(|e| panic!("expected the ID token to verify without the type, got {e:?}"));
 }

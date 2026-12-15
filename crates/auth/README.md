@@ -1,7 +1,7 @@
 # stridelabs-auth
 
 The resource-server half of slauth, the StrideLabs auth service: verify the
-RS256 access tokens slauth (Ory Hydra) issues — or, through
+RS256 access tokens slauth issues — or, through
 `Verifier::for_issuer`, another issuer's, under claim rules you choose — and
 hash the personal access tokens a service issues for itself.
 
@@ -111,7 +111,7 @@ let verifier = Verifier::new(
 let identity = verifier.verify_bearer(token).await?;   // -> VerifiedIdentity
 ```
 
-`Verifier` is cheap to clone (one `Arc`) and **must be built once**, not per
+`Verifier` is cheap to clone (two `Arc`s) and **must be built once**, not per
 request: the key cache lives inside it. Put it in `AppState`.
 
 `Verifier::new` builds the `JwksCache` itself, from `config.jwks_url`: a
@@ -126,24 +126,37 @@ can test its own wiring without an HTTP client.
 ### Tokens with other claim rules
 
 `verify_bearer` is for *sign-in* tokens: it insists on a non-empty `email` and
-`sub` and hands back a `VerifiedIdentity`. A token minted for another purpose
-— an MCP access token, whose audience is the MCP resource URL, whose email is
-optional and whose scopes are the point — needs the same cryptography with
-different claims:
+`sub` and hands back a `VerifiedIdentity`.
+
+> **`verify_bearer` refuses a token without `email`** (`AuthError::MissingEmail`).
+> From slauth's plan-032 token release, an access token carries `email` only
+> when the grant holds the `email` scope: **every connector's token (an MCP
+> client's included) has none**, nor does a first-party client's that did not
+> ask for it. Wherever such a token can arrive, use `verify_bearer_claims` with
+> your own claims type, its `email` optional.
+
+A token minted for another purpose — an MCP access token, whose audience is
+the MCP resource URL, whose email is optional and whose scopes are the point —
+needs the same cryptography with different claims:
 
 ```rust
+use stridelabs_auth::{ScopeClaim, ScopeSource};
+
 #[derive(serde::Deserialize)]
-struct McpClaims {
+struct ApiClaims {
     #[serde(default)]
     sub: String,
     #[serde(default)]
-    scope: Option<String>,
+    scope: Option<ScopeClaim>,
+    #[serde(default)]
+    scp: Option<ScopeClaim>,
 }
 
-let claims: McpClaims = verifier.verify_bearer_claims(token).await?;
+let claims: ApiClaims = verifier.verify_bearer_claims(token).await?;
 if claims.sub.is_empty() {
     // the caller's rule to enforce, not this crate's
 }
+let scopes = ScopeSource::ScopeThenScp.scopes(claims.scope, claims.scp); // BTreeSet<String>
 ```
 
 `Verifier::verify_bearer_claims::<C>` fetches the key set by `kid` exactly as
@@ -156,6 +169,60 @@ checked** — the caller owns those, including rejecting an empty `sub` if it
 keys rows on it. A claim set that does not deserialize into `C` is
 `AuthError::InvalidToken("claims are malformed")`, never serde's message
 (which can quote the value). `stridelabs-mcp`'s verifier is built on this.
+
+### slauth's RFC 9068 tokens: `at+jwt`, scopes, app name (v0.13.0)
+
+slauth's plan-032 token release types people's access tokens `at+jwt`
+(RFC 9068), writes `scope` (one space-separated string) beside `scp` (the
+array), and releases `email` and `name` only by scope. Three opt-in pieces
+follow it; none changes anything for a consumer that does not use it.
+
+- **Require `typ: at+jwt`.** `ClaimChecks::with_access_token_type(true)`
+  refuses a token whose header `typ` is not `at+jwt` or `application/at+jwt`
+  (ignoring ASCII case), or is missing or `null`:
+  `AuthError::InvalidToken("token type is not accepted")`, after every other
+  check. A `typ` of another JSON type, or one named twice, is a header
+  jsonwebtoken cannot read, refused as before whether or not this is on
+  (`AuthError::MalformedToken` from a verifier). It is what refuses a user's ID token presented as a bearer token.
+  `Verifier::with_access_token_type(true)` sets it on a built verifier (the
+  way for `Verifier::new`), and `stridelabs-mcp`'s
+  `McpVerifier::with_access_token_type` likewise. **Off by default; turn it on
+  only once slauth's token release is the only slauth running in every
+  environment you trust, plus one access-token lifetime and the leeway**
+  (16 minutes today): a token minted earlier is typed `JWT`. Type your own
+  test tokens first (`TestKey::mint_with_typ(Some("at+jwt"), …)`).
+- **Scopes.** `ScopeSource::scopes(scope, scp)` reads the two claims, declared
+  as `Option<ScopeClaim>` in your claims type (above).
+  `ScopeSource::ScopeThenScp` reads `scope` when present, else `scp`: right
+  for slauth's tokens on both sides of its release. `ScopeSource::Union`
+  (the default, and `McpVerifier`'s) grants both. A claim of any other shape
+  fails the claims type ("claims are malformed"); `null` is absent. A
+  `serde_json::Value` caller reads one with
+  `Option::<ScopeClaim>::deserialize(&claims["scope"])`. Neither `Claims` nor
+  `VerifiedIdentity` carries scopes.
+- **Name the app.** `AppName::new("slaudio")?` (1–64 bytes of ASCII letters,
+  digits, `.`, `_`, `-`), given to `JwksCache::with_app_name(&app)` and
+  `PatValidator::with_app_name(&app)`, sends
+  `User-Agent: stridelabs-auth/<version> (slaudio)` on each key fetch and PAT
+  validation, replacing the client's own for that request; slauth's log reads
+  it to see which app still uses an old shape. Without one, the requests are
+  built as before. A `Verifier::new` verifier builds its own cache, so take
+  `Verifier::with_cache` (or, for MCP, `McpVerifier::with_cache`) to name the
+  app in its fetches.
+
+```rust
+use stridelabs_auth::{AppName, Audience, ClaimChecks, JwksCache, PatValidator, Verifier};
+
+let app = AppName::new("cadence-server")?;
+let checks = ClaimChecks::new(&config.issuer, Audience::Required(config.audience.clone()))
+    .with_nbf_validation(false)          // `Verifier::new`'s rules...
+    .with_access_token_type(true);       // ...plus `at+jwt`, once it is safe
+let verifier = Verifier::with_cache(
+    checks,
+    JwksCache::new(&config.jwks_url, http.clone()).with_app_name(&app),
+);
+let pats = PatValidator::from_config(&config, no_redirects).map(|pats| pats.with_app_name(&app));
+```
 
 ### Tokens from another issuer: `Verifier::for_issuer`
 
@@ -275,8 +342,9 @@ them. There is no `Default` for `Audience` and no conversion into
 **`Audience::IfPresent` accepts a token without `aud`**, so it is safe only
 when the issuer names the audience in every token it mints for another
 service: a token with no `aud` from the exact issuer you require passes,
-whoever it was minted for. Hydra (slauth) stamps the audiences a client asked
-for, and an empty array (which `IfPresent` refuses) when it asked for none.
+whoever it was minted for. slauth stamps the audiences a client asked for (or
+its default), and an empty array (which `IfPresent` refuses) when there are
+none.
 jsonwebtoken lets an `aud` it cannot parse through when `aud` is not
 required, so this crate checks `IfPresent` itself, after the signature.
 
@@ -814,6 +882,9 @@ away (`.email("")`, `.without_email()`, `.subject("")`, `.expires_in(-3600)`,
 `.claim("scp", json!(["a"]))`, `.claim("client_id", json!("c"))` — and is
 applied last, so it also replaces one of the builder's own (an `aud` array,
 say).
+`TestKey::mint_with_typ(Some("at+jwt"), &claims)` mints a token typed as
+slauth types its access tokens (`None` leaves `typ` out; `mint` writes `JWT`),
+and `mint_with_kid_and_typ` takes both.
 `TestKey::secondary()` is an unrelated keypair, for the two cases that need a
 key the verifier does not trust: a wrong-key signature (`mint_with_kid` with
 the primary kid) and a rotation the cache has to notice.
@@ -826,9 +897,12 @@ global `*.pem` rule with an explicit exception for that directory.
 
 ### Against a live issuer
 
-`tests/live_issuer.rs` checks the crate against a real issuer: seven
+`tests/live_issuer.rs` checks the crate against a real issuer: eight
 `#[ignore]`d tests, which **panic** without their variables instead of
-skipping. Run them with
+skipping. The profile test accepts scopes in `scope` or `scp`, and one test
+requires `typ: at+jwt` of the access token and refuses the ID token on its
+type, so it needs an issuer that types its access tokens (slauth from its
+plan-032 token release). Run them with
 
 ```sh
 cargo test -p stridelabs-auth --features test-support --test live_issuer -- --ignored

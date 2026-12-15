@@ -51,8 +51,11 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use serde::Deserialize;
+/// stridelabs-auth's since v0.13.0, where a REST API reads scopes with the
+/// same code; still importable from here and from the crate root.
+pub use stridelabs_auth::ScopeSource;
 use stridelabs_auth::{
-    Audience, AuthError, ClaimChecks, JwksCache, ScreenPolicy, SlauthConfig, Verifier,
+    Audience, AuthError, ClaimChecks, JwksCache, ScopeClaim, ScreenPolicy, SlauthConfig, Verifier,
 };
 
 use crate::principal::{AuthMethod, Principal};
@@ -150,28 +153,6 @@ where
     }
 }
 
-/// Which of a JWT's scope claims a [`McpVerifier`] reads
-/// ([`McpVerifier::with_scope_source`]).
-///
-/// Either way, each claim may be a space-separated string or an array, and
-/// either claim present in any other shape (a number, an object, an array
-/// holding a non-string) is [`VerifyError::Invalid`], even one this source
-/// would not read. A `null` claim counts as absent.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum ScopeSource {
-    /// The union of `scope` and `scp`: what every [`McpVerifier`] has always
-    /// granted, and the default.
-    #[default]
-    Union,
-    /// `scope` when the token carries it, else `scp`: the precedence fastmcp
-    /// (and so a Python MCP server built on it) applies. A `scope` that is
-    /// present but empty grants nothing, whatever `scp` holds. Never more
-    /// than [`ScopeSource::Union`] grants: for a token carrying both, a
-    /// scope only `scp` names is not granted.
-    ScopeThenScp,
-}
-
 /// Why [`McpVerifier::with_cache`] refused its [`ClaimChecks`]: they would
 /// check tokens for something other than the [`ProtectedResource`].
 ///
@@ -219,6 +200,27 @@ impl McpVerifier {
     /// function's last two arguments. Those checks have
     /// [`ProtectedResource::claim_checks`]'s defaults, `nbf` checked among
     /// them; `.with_nbf_validation(false)` keeps this function's `nbf` rule.
+    ///
+    /// To name the app in the key fetches' `User-Agent`
+    /// ([`JwksCache::with_app_name`]), build the cache yourself, with this
+    /// function's rules exactly:
+    ///
+    /// ```no_run
+    /// # fn example(resource: &stridelabs_mcp::ProtectedResource, http: reqwest::Client)
+    /// # -> Result<(), Box<dyn std::error::Error>> {
+    /// use stridelabs_auth::{AppName, JwksCache};
+    /// use stridelabs_mcp::McpVerifier;
+    ///
+    /// let app = AppName::new("parcel")?;
+    /// let verifier = McpVerifier::with_cache(
+    ///     resource,
+    ///     resource.claim_checks().with_nbf_validation(false),
+    ///     JwksCache::new("https://auth.stridelabs.ai/jwks.json", http).with_app_name(&app),
+    /// )?
+    /// .with_access_token_type(true); // once it is safe: see that method
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn new(
         resource: &ProtectedResource,
         jwks_url: impl Into<String>,
@@ -323,6 +325,24 @@ impl McpVerifier {
         self
     }
 
+    /// This verifier with [`ClaimChecks::with_access_token_type`] set to
+    /// `on` in its claim rules ([`Verifier::with_access_token_type`]): a JWT
+    /// whose header does not type it `at+jwt` is [`VerifyError::Invalid`].
+    /// The way to require it of a [`McpVerifier::new`] verifier; a
+    /// [`McpVerifier::with_cache`] one can take it in its checks instead.
+    ///
+    /// Off by default. Turn it on only once every slauth this endpoint
+    /// trusts types its access tokens, plus one access-token lifetime and
+    /// this verifier's leeway ([`ClaimChecks::with_access_token_type`] says
+    /// why). A credential
+    /// routed by prefix ([`McpVerifier::with_credential`]) is the app's, and
+    /// this never reaches it.
+    #[must_use]
+    pub fn with_access_token_type(mut self, on: bool) -> McpVerifier {
+        self.jwt = self.jwt.with_access_token_type(on);
+        self
+    }
+
     /// This verifier reading scopes from `source` ([`ScopeSource::Union`] by
     /// default).
     #[must_use]
@@ -362,10 +382,11 @@ impl McpVerifier {
     ///
     /// For a JWT: everything stridelabs-auth checks (an RS256-fit key under
     /// the `kid`, the signature, `exp`, `iss`, `aud`, and `nbf` where the
-    /// claim checks say so), then a non-empty `sub`. Scopes come from `scope`
-    /// (a space-separated string) and `scp` (Hydra's array) as the
-    /// [`ScopeSource`] says, by default their union; either claim may be a
-    /// string or an array.
+    /// claim checks say so, and the header's `typ` under
+    /// [`McpVerifier::with_access_token_type`]), then a non-empty `sub`.
+    /// Scopes come from `scope` (a space-separated string) and `scp` (an
+    /// array) as the [`ScopeSource`] says, by default their union; either
+    /// claim may be a string or an array.
     /// `client_id` comes from `client_id`, else `azp`. `email` and `name`
     /// are optional; an empty one counts as absent.
     pub async fn verify(&self, token: &str) -> Result<Principal, VerifyError> {
@@ -430,26 +451,6 @@ struct McpClaims {
     name: Option<String>,
 }
 
-/// A scope claim in either shape issuers use: a space-separated string
-/// (RFC 6749 / RFC 9068 `scope`) or an array (Hydra's `scp`).
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum ScopeClaim {
-    Joined(String),
-    List(Vec<String>),
-}
-
-impl ScopeClaim {
-    fn into_scopes(self) -> Vec<String> {
-        match self {
-            ScopeClaim::Joined(joined) => joined.split_whitespace().map(str::to_owned).collect(),
-            // Array items are scopes already; an item with a space in it is
-            // not a scope token and simply never matches a required one.
-            ScopeClaim::List(list) => list.into_iter().filter(|scope| !scope.is_empty()).collect(),
-        }
-    }
-}
-
 impl McpClaims {
     fn into_principal(self, source: ScopeSource) -> Result<Principal, VerifyError> {
         // Tools key users on the subject: an empty one would make every such
@@ -458,14 +459,7 @@ impl McpClaims {
             return Err(AuthError::MissingSubject.into());
         }
         let present = |value: Option<String>| value.filter(|value| !value.is_empty());
-        let scp = match source {
-            ScopeSource::ScopeThenScp if self.scope.is_some() => None,
-            _ => self.scp,
-        };
-        let scopes = [self.scope, scp]
-            .into_iter()
-            .flatten()
-            .flat_map(ScopeClaim::into_scopes);
+        let scopes = source.scopes(self.scope, self.scp);
         let mut principal = Principal::new(self.sub, scopes, AuthMethod::Jwt);
         principal.client_id = present(self.client_id).or_else(|| present(self.azp));
         principal.email = present(self.email);
@@ -1095,6 +1089,72 @@ mod tests {
                 assert!(!err.to_string().contains("hunter2"));
             }
         }
+    }
+
+    #[test]
+    fn scope_source_keeps_both_of_its_paths_and_is_stridelabs_auths() {
+        // cargo-semver-checks cannot follow a re-export of another crate's
+        // type, and reports both paths removed: they are not.
+        let from_here: stridelabs_auth::ScopeSource = crate::verifier::ScopeSource::ScopeThenScp;
+        let from_the_root: stridelabs_auth::ScopeSource = crate::ScopeSource::default();
+        assert_ne!(from_here, from_the_root);
+    }
+
+    #[tokio::test]
+    async fn the_access_token_type_reaches_both_constructors() {
+        use crate::test_support::access_token;
+
+        let server = jwks_issuer().await;
+        let resource = resource();
+        let jwt = access_token(&resource).mint();
+        let typed = access_token(&resource).typ("at+jwt").mint();
+        let cache = || JwksCache::new(format!("{}/jwks", server.uri()), reqwest::Client::new());
+
+        // Off by default: the `JWT` an older slauth types its tokens with
+        // passes, and so does `at+jwt` (the negative control's other half).
+        let plain = verifier(&server);
+        assert!(!plain.claim_checks().requires_access_token_type());
+        for token in [&jwt, &typed] {
+            plain.verify(token).await.expect("off: any type passes");
+        }
+
+        let through_new = verifier(&server).with_access_token_type(true);
+        let through_checks = McpVerifier::with_cache(
+            &resource,
+            resource
+                .claim_checks()
+                .with_nbf_validation(false)
+                .with_access_token_type(true),
+            cache(),
+        )
+        .expect("the resource's own checks");
+        // `new`'s rules plus the type, whichever way it was asked for.
+        assert_eq!(through_new.claim_checks(), through_checks.claim_checks());
+        for verifier in [through_new, through_checks] {
+            verifier.verify(&typed).await.expect("on: at+jwt passes");
+            for refused in [
+                jwt.clone(),
+                access_token(&resource).without_typ().mint(),
+                access_token(&resource).typ("jwt").mint(),
+            ] {
+                assert_eq!(
+                    verifier.verify(&refused).await.unwrap_err(),
+                    VerifyError::invalid("token rejected: token type is not accepted")
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_access_token_type_never_reaches_a_prefixed_credential() {
+        let server = jwks_issuer().await;
+        let verifier = verifier(&server)
+            .with_access_token_type(true)
+            .with_credential("pcl_", |_token: String| async {
+                Ok(Principal::new("user-1", ["parcel:read"], AuthMethod::Token))
+            });
+        let principal = verifier.verify("pcl_anything").await.expect("the app's");
+        assert_eq!(principal.subject, "user-1");
     }
 
     #[test]

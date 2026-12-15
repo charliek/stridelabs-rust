@@ -11,6 +11,69 @@ for a consumer's pin.
 
 ## [Unreleased]
 
+### slauth's RFC 9068 tokens: `at+jwt`, scopes, app name (stridelabs-auth, stridelabs-mcp)
+
+slauth's plan-032 token release types people's access tokens `at+jwt`
+(RFC 9068), writes `scope` (a space-separated string) beside `scp` (the
+array), and releases `email` and `name` only by scope. This release adds what
+a resource server needs to follow it. **Everything new is opt-in and off by
+default: a consumer that changes nothing verifies exactly as before.** The
+workspace version moves to 0.13.0.
+
+- **Require `typ: at+jwt`** (stridelabs-auth). `ClaimChecks::with_access_token_type(bool)`
+  and `requires_access_token_type()`. On, the header's `typ` must be
+  `at+jwt` or `application/at+jwt`, ignoring ASCII case; `JWT`, none or
+  `null` is `AuthError::InvalidToken("token type is not accepted")`, checked
+  after every other claim rule. (A `typ` of another JSON type, or named twice,
+  is a header jsonwebtoken already refuses, on or off.) It refuses a user's ID token presented as a bearer token.
+  `Verifier::with_access_token_type(bool)` sets it on a built verifier (the
+  way for `Verifier::new`), and `McpVerifier::with_access_token_type(bool)`
+  (stridelabs-mcp) on an MCP verifier; `McpVerifier::with_cache` also takes it
+  in its checks. `Verifier`'s claim rules now sit in their own `Arc`, so it is
+  two `Arc`s to clone, not one.
+  **When to turn it on:** once slauth's token release is the only slauth
+  running in every environment the app trusts, plus one access-token lifetime
+  and the verifier's leeway (16 minutes today), and once the app's own test
+  tokens and fakes are typed `at+jwt`. Turning it on sets a rollback floor:
+  slauth then can't roll back below that release.
+- **Scopes for any caller** (stridelabs-auth). `ScopeSource` moves here from
+  stridelabs-mcp, which re-exports it (same path, same type, default still
+  `Union`), with `ScopeClaim` (a scope claim's value, string or array) and
+  `ScopeSource::scopes(scope, scp) -> BTreeSet<String>`, the one reader
+  `McpVerifier` now uses too. A REST API declares `scope` and `scp` as
+  `Option<ScopeClaim>` in its own claims type and reads them with
+  `ScopeSource::ScopeThenScp` (`scope` when present, else `scp`). `Claims` and
+  `VerifiedIdentity` are unchanged.
+- **Name the app** (stridelabs-auth). `AppName::new(name)` (1–64 bytes of
+  ASCII letters, digits, `.`, `_`, `-`; `AppNameError` otherwise, quoting
+  nothing), given to `JwksCache::with_app_name(&app)` and
+  `PatValidator::with_app_name(&app)`, sends
+  `User-Agent: stridelabs-auth/0.13.0 (<app>)` on each key fetch and PAT
+  validation, in place of the client's own for that request. Without one, the
+  requests are built as before. An `McpVerifier::new` or `Verifier::new`
+  verifier builds its own cache: name the app through `with_cache` (the MCP
+  README has `new`'s exact rules for it).
+- **Test support.** `TestKey::mint_with_typ(Option<&str>, &claims)` and
+  `TestKey::mint_with_kid_and_typ`; stridelabs-mcp's `AccessToken::typ(..)` and
+  `without_typ()`. Tokens minted as before are still typed `JWT`.
+- **`verify_bearer` refuses a token without `email`**, as it always has, and
+  the docs now say what that means after slauth's token release: every
+  connector's token, and any first-party token granted without the `email`
+  scope, is `AuthError::MissingEmail`. Use `verify_bearer_claims` with a
+  claims type of your own wherever such a token can arrive. No app in the
+  fleet calls `verify_bearer` today.
+- **Docs** stop calling slauth "Ory Hydra" (stridelabs-auth, stridelabs-mcp).
+- **The live-issuer tests** (`tests/live_issuer.rs`) accept scopes in `scope`
+  or `scp`, and gain `access_token_is_typed_and_id_token_is_not`, which needs
+  an issuer typing its access tokens `at+jwt`: slauth from its plan-032 token
+  release (its reference server's `run-client-tests.sh` runs them).
+
+**Taking this release in an app:** bump the tag; build an `AppName` once and
+give it to each `JwksCache` and `PatValidator`; require `at+jwt` on every path
+that takes a slauth access token (REST and MCP, and an MCP credential the app
+verifies itself) only when the condition above holds; read scopes with
+`ScopeSource` if the app needs them.
+
 ## [0.12.0] - 2026-12-12
 
 ### Rust 1.100.1 (what a consumer does when taking this release)

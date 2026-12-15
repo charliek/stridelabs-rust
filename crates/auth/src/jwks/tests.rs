@@ -2446,3 +2446,47 @@ mod http_log {
         logs
     }
 }
+
+#[tokio::test]
+async fn an_app_name_sets_the_user_agent_and_none_leaves_the_request_alone() {
+    let app = AppName::new("slaudio").expect("a name");
+    let ours = format!("stridelabs-auth/{} (slaudio)", env!("CARGO_PKG_VERSION"));
+    let with_default = reqwest::Client::builder()
+        .user_agent("the-apps-own/1.0")
+        .build()
+        .expect("a client");
+
+    // (client, app name, the User-Agent the issuer sees)
+    for (http, app_name, expected) in [
+        (reqwest::Client::new(), None, None),
+        (with_default.clone(), None, Some("the-apps-own/1.0")),
+        (reqwest::Client::new(), Some(&app), Some(ours.as_str())),
+        (with_default, Some(&app), Some(ours.as_str())),
+    ] {
+        let server = primary_issuer(1).await;
+        let mut cache = JwksCache::new(jwks_url_of(&server), http);
+        if let Some(app) = app_name {
+            cache = cache.with_app_name(app);
+        }
+        assert_eq!(cache.app_name(), app_name);
+        cache.jwks_for_kid(PRIMARY_KID).await.expect("the set");
+        let requests = server.received_requests().await.expect("recording is on");
+        // Every value, so a duplicated header shows.
+        let seen: Vec<Vec<&str>> = requests
+            .iter()
+            .map(|request| {
+                request
+                    .headers
+                    .get_all("user-agent")
+                    .iter()
+                    .map(|value| value.to_str().expect("ASCII"))
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            vec![Vec::from_iter(expected)],
+            "app name {app_name:?}"
+        );
+    }
+}

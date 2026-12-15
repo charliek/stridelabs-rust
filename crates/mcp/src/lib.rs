@@ -11,8 +11,9 @@
 //! - [`metadata_router`] — the RFC 9728 protected-resource metadata document
 //!   at both origin-root well-known paths.
 //! - [`McpVerifier`] — slauth RS256 JWTs with audience = the resource URL
-//!   (scopes from `scope` and Hydra's `scp`, as the [`ScopeSource`] says;
-//!   the REST API's claim rules with [`McpVerifier::with_cache`]), plus
+//!   (scopes from `scope` and `scp`, as the [`ScopeSource`] says; the REST
+//!   API's claim rules with [`McpVerifier::with_cache`]; `typ: at+jwt`
+//!   required with [`McpVerifier::with_access_token_type`]), plus
 //!   app-verified credentials
 //!   selected by prefix ([`CredentialVerifier`]); an issuer outage is
 //!   [`VerifyError::Unavailable`], never a rejection.

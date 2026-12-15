@@ -68,6 +68,7 @@ pub fn access_token(resource: &ProtectedResource) -> AccessToken {
     AccessToken {
         claims: TestClaims::new(resource.issuer(), resource.url()),
         scopes: Some(resource.scopes_supported().to_vec()),
+        typ: Some("JWT".to_owned()),
         key: TestKey::primary(),
     }
 }
@@ -78,6 +79,8 @@ pub struct AccessToken {
     claims: TestClaims,
     /// `None`: no `scope` claim at all.
     scopes: Option<Vec<String>>,
+    /// The header's `typ`; `None` leaves it out.
+    typ: Option<String>,
     key: TestKey,
 }
 
@@ -98,8 +101,9 @@ impl AccessToken {
         self
     }
 
-    /// Omit the `scope` claim (for a token that carries Hydra's `scp`
-    /// instead, set with [`AccessToken::claim`]).
+    /// Omit the `scope` claim (for a token that carries only `scp`, set with
+    /// [`AccessToken::claim`], as slauth's did before its plan-032 token
+    /// release).
     pub fn without_scope(mut self) -> AccessToken {
         self.scopes = None;
         self
@@ -135,6 +139,20 @@ impl AccessToken {
         self
     }
 
+    /// Set the header's `typ` (`JWT` by default): `"at+jwt"` types the token
+    /// as slauth does from its plan-032 token release, which
+    /// [`crate::McpVerifier::with_access_token_type`] requires.
+    pub fn typ(mut self, typ: impl Into<String>) -> AccessToken {
+        self.typ = Some(typ.into());
+        self
+    }
+
+    /// Leave `typ` out of the header.
+    pub fn without_typ(mut self) -> AccessToken {
+        self.typ = None;
+        self
+    }
+
     /// Sign with stridelabs-auth's *secondary* test key instead, under the
     /// primary key's `kid`: a forged signature the verifier must refuse.
     pub fn signed_by_untrusted_key(mut self) -> AccessToken {
@@ -151,7 +169,8 @@ impl AccessToken {
                 .entry("scope")
                 .or_insert_with(|| json!(scopes.join(" ")));
         }
-        self.key.mint_with_kid(TestKey::primary().kid(), &claims)
+        self.key
+            .mint_with_kid_and_typ(TestKey::primary().kid(), self.typ.as_deref(), &claims)
     }
 }
 

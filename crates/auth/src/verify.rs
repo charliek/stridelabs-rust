@@ -49,6 +49,10 @@ const NOT_WHOLE_SECONDS: &str = "a time claim is not a whole number of seconds";
 /// [`ClaimChecks::with_string_issuer`].
 const NOT_A_STRING_ISSUER: &str = "the issuer claim is not a string";
 
+/// The [`AuthError::InvalidToken`] reason under
+/// [`ClaimChecks::with_access_token_type`].
+const NOT_AN_ACCESS_TOKEN_TYPE: &str = "token type is not accepted";
+
 /// The [`AuthError::InvalidToken`] reason for a payload a type rule cannot
 /// read: one naming a claim it reads twice, or holding one serde_json
 /// cannot (`1e400`). The reason [`invalid_token`] gives claims that
@@ -78,8 +82,9 @@ pub enum Audience {
     /// meant for it. **Safe only when the issuer names the audience in every
     /// token it mints for another service**: a token without `aud` is
     /// accepted from the exact `iss` the [`ClaimChecks`] require, whoever it
-    /// was minted for. Hydra (slauth) stamps the audiences a client asked
-    /// for, and an empty array, which this refuses, when it asked for none.
+    /// was minted for. slauth stamps the audiences a client asked for (or
+    /// its default), and an empty array, which this refuses, when there are
+    /// none.
     IfPresent(String),
     /// `aud` is **not checked**: absent, present, or naming another service
     /// altogether, it passes.
@@ -120,10 +125,12 @@ pub enum Audience {
 ///   JSON integer ([`time_claims_are_whole_seconds`]).
 /// - Under [`ClaimChecks::with_string_issuer`] (off by default), `iss` must
 ///   also be a JSON string ([`issuer_is_a_string`]).
+/// - Under [`ClaimChecks::with_access_token_type`] (off by default), the
+///   header's `typ` must be `at+jwt` or `application/at+jwt` (RFC 9068).
 ///
 /// [`ClaimChecks::new`] starts from a 60 s leeway ([`DEFAULT_LEEWAY`]) with
-/// `nbf` checked, and neither integer time claims nor a string issuer
-/// required. [`Verifier::new`]'s
+/// `nbf` checked, and none of integer time claims, a string issuer or the
+/// access-token type required. [`Verifier::new`]'s
 /// rules, kept as they have always been, differ in one respect: `nbf` is not
 /// checked (see [`Verifier::claim_checks`]).
 ///
@@ -143,6 +150,7 @@ pub struct ClaimChecks {
     validate_nbf: bool,
     integer_time_claims: bool,
     string_issuer: bool,
+    access_token_type: bool,
 }
 
 impl ClaimChecks {
@@ -156,6 +164,7 @@ impl ClaimChecks {
             validate_nbf: true,
             integer_time_claims: false,
             string_issuer: false,
+            access_token_type: false,
         }
     }
 
@@ -237,6 +246,38 @@ impl ClaimChecks {
         self
     }
 
+    /// Whether the token's header must type it as an access token, as RFC
+    /// 9068 §4 asks of a resource server: `typ` present, a JSON string named
+    /// once, and `at+jwt` or `application/at+jwt`, ignoring ASCII case (a
+    /// media type's case does not matter, RFC 7515 §4.1.9). Off by default,
+    /// and on [`Verifier::new`], [`Verifier::claims_with_jwks`] and
+    /// [`Verifier::verify_with_jwks`], which build their own checks
+    /// ([`Verifier::with_access_token_type`] turns it on for a built
+    /// verifier).
+    ///
+    /// On, any other `typ` is refused, as [`AuthError::InvalidToken`]
+    /// ("token type is not accepted"): `JWT` (an ID token, or an access
+    /// token from an issuer that does not type them), none at all, or
+    /// `null`. A header jsonwebtoken itself cannot read (a `typ` that is
+    /// another JSON type, or one named twice) never gets this far, on or
+    /// off: a verifier refuses it as [`AuthError::MalformedToken`] before
+    /// the key lookup, and [`Verifier::claims_with_jwks_checked`] as
+    /// [`AuthError::InvalidToken`] ("claims are malformed"); the rule would
+    /// refuse it too. The check runs after every other one, so a token
+    /// another rule refuses keeps that rule's reason.
+    ///
+    /// **When to turn it on:** only once every issuer this service trusts
+    /// types its access tokens. slauth does from its plan-032 token release;
+    /// a token minted by an older release is typed `JWT` and is refused, so
+    /// wait until that release is the only one running, plus one access-token
+    /// lifetime and this leeway. Mint test tokens with
+    /// `TestKey::mint_with_typ` (feature `test-support`).
+    #[must_use]
+    pub fn with_access_token_type(mut self, on: bool) -> ClaimChecks {
+        self.access_token_type = on;
+        self
+    }
+
     /// The `iss` a token must carry, exactly.
     pub fn issuer(&self) -> &str {
         &self.issuer
@@ -267,6 +308,12 @@ impl ClaimChecks {
     /// ([`ClaimChecks::with_string_issuer`]).
     pub fn requires_string_issuer(&self) -> bool {
         self.string_issuer
+    }
+
+    /// Whether the header must type the token `at+jwt`
+    /// ([`ClaimChecks::with_access_token_type`]).
+    pub fn requires_access_token_type(&self) -> bool {
+        self.access_token_type
     }
 
     /// [`Verifier::new`]'s rules, unchanged since before `ClaimChecks`
@@ -313,8 +360,21 @@ impl ClaimChecks {
     /// [`ClaimChecks::validation`], then, under [`Audience::IfPresent`],
     /// [`audience_if_present`], then, when required,
     /// [`time_claims_are_whole_seconds`], then, when required,
-    /// [`issuer_is_a_string`].
+    /// [`issuer_is_a_string`], then, when required, [`typed_access_token`].
     fn claims<C: DeserializeOwned>(&self, token: &str, key: &DecodingKey) -> Result<C, AuthError> {
+        let claims = self.registered_claims(token, key)?;
+        if self.access_token_type && !typed_access_token(token) {
+            return Err(AuthError::InvalidToken(NOT_AN_ACCESS_TOKEN_TYPE.into()));
+        }
+        Ok(claims)
+    }
+
+    /// Every check of [`ClaimChecks::claims`] but the header's type.
+    fn registered_claims<C: DeserializeOwned>(
+        &self,
+        token: &str,
+        key: &DecodingKey,
+    ) -> Result<C, AuthError> {
         let claims = decode::<C>(token, key, &self.validation())
             .map(|data| data.claims)
             .map_err(|err| invalid_token(&err))?;
@@ -628,6 +688,67 @@ fn audience_if_present(token: &str, audience: &str) -> bool {
     }
 }
 
+/// [`ClaimChecks::with_access_token_type`]'s rule, on the header of a token
+/// jsonwebtoken has just verified: `typ` present once, a JSON string, and
+/// `at+jwt` or `application/at+jwt` in any ASCII case.
+///
+/// The header is read member by member rather than through jsonwebtoken's
+/// `Header`, which cannot tell a `typ` named twice from one named once.
+fn typed_access_token(token: &str) -> bool {
+    /// The header's `typ` string, `None` when absent or `null`. Reading
+    /// fails on a second `typ`, and on one of any other type.
+    struct Typ(Option<String>);
+
+    impl<'de> Deserialize<'de> for Typ {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Typ, D::Error> {
+            struct Visitor;
+
+            impl<'de> serde::de::Visitor<'de> for Visitor {
+                type Value = Typ;
+
+                fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    formatter.write_str("a JSON object")
+                }
+
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> Result<Typ, A::Error> {
+                    let (mut seen, mut typ) = (false, None);
+                    // An owned key: one with an escape (`"\u0074yp"`) is `typ`.
+                    while let Some(key) = map.next_key::<String>()? {
+                        if key != "typ" {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                            continue;
+                        }
+                        if seen {
+                            return Err(serde::de::Error::duplicate_field("typ"));
+                        }
+                        seen = true;
+                        typ = map.next_value::<Option<String>>()?;
+                    }
+                    Ok(Typ(typ))
+                }
+            }
+
+            deserializer.deserialize_map(Visitor)
+        }
+    }
+
+    let Some(header) = token.split('.').next() else {
+        return false;
+    };
+    let Ok(header_json) = URL_SAFE_NO_PAD.decode(header) else {
+        return false;
+    };
+    match serde_json::from_slice::<Typ>(&header_json) {
+        Ok(Typ(Some(typ))) => {
+            typ.eq_ignore_ascii_case("at+jwt") || typ.eq_ignore_ascii_case("application/at+jwt")
+        }
+        _ => false,
+    }
+}
+
 impl fmt::Debug for ClaimChecks {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ClaimChecks")
@@ -637,16 +758,18 @@ impl fmt::Debug for ClaimChecks {
             .field("validate_nbf", &self.validate_nbf)
             .field("integer_time_claims", &self.integer_time_claims)
             .field("string_issuer", &self.string_issuer)
+            .field("access_token_type", &self.access_token_type)
             .finish()
     }
 }
 
 /// The claims this crate reads. Anything else in the token is ignored.
 ///
-/// slauth injects `email` and `name` at the consent step, but both are
-/// declared optional here so that a token which omits them fails the
-/// *documented* check ([`AuthError::MissingEmail`]) rather than a
-/// deserialization error — the distinction matters when reading a log.
+/// slauth writes `email` and `name` only when the grant holds the `email`
+/// and `profile` scopes, and both are declared optional here so that a token
+/// which omits them fails the *documented* check ([`AuthError::MissingEmail`])
+/// rather than a deserialization error — the distinction matters when
+/// reading a log.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Claims {
     /// The OIDC subject. `default` so an absent claim arrives as `""` and is
@@ -679,13 +802,18 @@ pub struct VerifiedIdentity {
 /// choosing ([`Verifier::for_issuer`], or [`Verifier::with_cache`] over a
 /// cache the consumer built).
 ///
-/// Cheap to clone (one `Arc`), and **meant to be cloned rather than rebuilt**:
+/// Cheap to clone (two `Arc`s), and **meant to be cloned rather than rebuilt**:
 /// the key cache lives inside, so a verifier constructed per request would
 /// fetch the JWKS per request. Build one in the service's application state
 /// and clone it from there.
 #[derive(Debug, Clone)]
 pub struct Verifier {
     inner: Arc<Inner>,
+    /// What `verify_bearer_claims` checks: derived from the config by
+    /// `Verifier::new`, the consumer's own by `Verifier::for_issuer`. Outside
+    /// `inner`, so that [`Verifier::with_access_token_type`] can set it on a
+    /// verifier already built; copied on write if the verifier was cloned.
+    checks: Arc<ClaimChecks>,
     /// What is checked before the key lookup: outside the `Arc`, so that
     /// [`Verifier::screen`] can set it on a verifier already built.
     screen: ScreenPolicy,
@@ -700,9 +828,6 @@ pub struct Verifier {
 #[derive(Debug)]
 struct Inner {
     config: SlauthConfig,
-    /// What `verify_bearer_claims` checks: derived from `config` by
-    /// `Verifier::new`, the consumer's own by `Verifier::for_issuer`.
-    checks: ClaimChecks,
     jwks: JwksCache,
 }
 
@@ -727,11 +852,8 @@ impl Verifier {
 
     fn from_parts(config: SlauthConfig, checks: ClaimChecks, jwks: JwksCache) -> Verifier {
         Verifier {
-            inner: Arc::new(Inner {
-                config,
-                checks,
-                jwks,
-            }),
+            inner: Arc::new(Inner { config, jwks }),
+            checks: Arc::new(checks),
             screen: ScreenPolicy::default(),
         }
     }
@@ -869,19 +991,41 @@ impl Verifier {
     /// Handy for [`Verifier::claims_with_jwks_checked`] in a test of the
     /// consumer's own wiring.
     pub fn claim_checks(&self) -> &ClaimChecks {
-        &self.inner.checks
+        &self.checks
+    }
+
+    /// This verifier with [`ClaimChecks::with_access_token_type`] set to
+    /// `on` in its claim rules, everything else about them unchanged: the
+    /// way to require `typ: at+jwt` of a [`Verifier::new`] verifier, whose
+    /// rules are built for it. (A [`Verifier::for_issuer`] or
+    /// [`Verifier::with_cache`] verifier can take it in its
+    /// [`ClaimChecks`] instead; this sets the same flag.)
+    ///
+    /// Off by default; [`ClaimChecks::with_access_token_type`] says when it
+    /// is safe to turn on.
+    #[must_use]
+    pub fn with_access_token_type(mut self, on: bool) -> Verifier {
+        Arc::make_mut(&mut self.checks).access_token_type = on;
+        self
     }
 
     /// Verify a bearer token's value (the part after `Bearer `).
     ///
     /// Everything [`Verifier::verify_bearer_claims`] checks, under this
     /// verifier's [`ClaimChecks`], then [`VerifiedIdentity`]'s rules: a
-    /// non-empty `email` and a non-empty `sub`. Those are slauth's sign-in
-    /// tokens' rules. On a [`Verifier::for_issuer`] verifier they apply
-    /// as-is, so this is meaningful only for an issuer whose access tokens
-    /// carry an email: WorkOS's carry none by default, and every one would be
-    /// [`AuthError::MissingEmail`]. Use [`Verifier::verify_bearer_claims`]
-    /// with a claims type of your own there, and check `sub` yourself.
+    /// non-empty `email` and a non-empty `sub`. On a [`Verifier::for_issuer`]
+    /// verifier they apply as-is, so this is meaningful only for an issuer
+    /// whose access tokens carry an email: WorkOS's carry none by default,
+    /// and every one would be [`AuthError::MissingEmail`].
+    ///
+    /// **slauth's access tokens carry `email` only when the grant holds the
+    /// `email` scope** (from its plan-032 token release: identity claims
+    /// follow the scope). Every connector's token, an MCP client's included,
+    /// has none, so this refuses all of them as [`AuthError::MissingEmail`],
+    /// and a first-party client that does not ask for `email` gets the same.
+    /// Use [`Verifier::verify_bearer_claims`] with a claims type of your own
+    /// (its `email` optional) wherever such a token may arrive, and check
+    /// `sub` yourself.
     ///
     /// May fetch the issuer's JWKS; see [`crate::jwks`] for when.
     pub async fn verify_bearer(&self, token: &str) -> Result<VerifiedIdentity, AuthError> {
@@ -928,7 +1072,7 @@ impl Verifier {
         } else {
             fit_key(&jwks, &kid)?
         };
-        self.inner.checks.claims(token, &key)
+        self.checks.claims(token, &key)
     }
 
     /// The whole of verification, minus the network.
@@ -1430,7 +1574,7 @@ mod tests {
     // --- the generic claims path ---------------------------------------------
 
     /// A claim set some other kind of token carries: no email in sight, a
-    /// space-separated `scope` string and Hydra's `scp` array.
+    /// space-separated `scope` string and the `scp` array.
     #[derive(Debug, serde::Deserialize)]
     struct ResourceClaims {
         sub: String,
@@ -4162,5 +4306,238 @@ mod tests {
             "a required claim is missing",
             "neither, iss 1e400",
         );
+    }
+
+    // --- `with_access_token_type`: the header's `typ` (RFC 9068 §4) --------
+
+    fn typed_checks() -> ClaimChecks {
+        client_checks().with_access_token_type(true)
+    }
+
+    /// `claims` signed under a hand-written `header` (JSON text): a header
+    /// jsonwebtoken cannot write (a repeated or non-string `typ`).
+    fn signed_with_header(header: &str, claims: TestClaims) -> String {
+        let payload = serde_json::to_vec(&claims.build()).expect("claims serialize");
+        let input = format!(
+            "{}.{}",
+            URL_SAFE_NO_PAD.encode(header),
+            URL_SAFE_NO_PAD.encode(payload)
+        );
+        let key = EncodingKey::from_rsa_pem(TestKey::primary().pem().as_bytes())
+            .expect("committed test key parses");
+        let signature =
+            jsonwebtoken::crypto::sign(input.as_bytes(), &key, Algorithm::RS256).expect("sign");
+        format!("{input}.{signature}")
+    }
+
+    /// A header with the primary kid and `typ_member` (JSON text, empty for
+    /// none) spliced in.
+    fn header_with(typ_member: &str) -> String {
+        let comma = if typ_member.is_empty() { "" } else { "," };
+        format!(r#"{{"alg":"RS256","kid":"{PRIMARY_KID}"{comma}{typ_member}}}"#)
+    }
+
+    #[test]
+    fn access_token_type_is_off_by_default_and_debug_prints_it() {
+        let checks = client_checks();
+        assert!(!checks.requires_access_token_type());
+        assert!(format!("{checks:?}").contains("access_token_type: false"));
+        assert!(typed_checks().requires_access_token_type());
+        assert!(format!("{:?}", typed_checks()).contains("access_token_type: true"));
+        // Off, every type passes: the `JWT` an ID token or an older slauth
+        // carries, no `typ`, and `at+jwt`.
+        let key = TestKey::primary();
+        for typ in [Some("JWT"), None, Some("at+jwt"), Some("anything")] {
+            checked(&key.mint_with_typ(typ, &client_claims().build()), &checks)
+                .unwrap_or_else(|e| panic!("typ {typ:?} refused while off: {e}"));
+        }
+    }
+
+    #[test]
+    fn on_the_access_token_types_pass_in_any_case() {
+        let key = TestKey::primary();
+        for typ in [
+            "at+jwt",
+            "application/at+jwt",
+            "AT+JWT",
+            "Application/At+Jwt",
+        ] {
+            checked(
+                &key.mint_with_typ(Some(typ), &client_claims().build()),
+                &typed_checks(),
+            )
+            .unwrap_or_else(|e| panic!("typ {typ:?} refused: {e}"));
+        }
+        // An escaped member name is still `typ`.
+        let escaped = signed_with_header(&header_with(r#""\u0074yp":"at+jwt""#), client_claims());
+        checked(&escaped, &typed_checks()).expect("an escaped typ is typ");
+    }
+
+    #[test]
+    fn on_any_other_type_is_refused() {
+        let key = TestKey::primary();
+        // The negative control: the same claims, typed `JWT`, which passes
+        // with the check off (above) and is refused with it on.
+        for typ in [
+            Some("JWT"),
+            None,
+            Some("jwt"),
+            Some("at+jwt "),
+            Some(" at+jwt"),
+            Some("at+jwt; charset=utf-8"),
+            Some("application/jwt"),
+            Some("at-jwt"),
+            Some(""),
+        ] {
+            assert_rejected(
+                checked(
+                    &key.mint_with_typ(typ, &client_claims().build()),
+                    &typed_checks(),
+                ),
+                "token type is not accepted",
+                &format!("typ {typ:?}"),
+            );
+        }
+        // `null` reaches the rule, which refuses it.
+        let null = signed_with_header(&header_with(r#""typ":null"#), client_claims());
+        assert_rejected(
+            checked(&null, &typed_checks()),
+            "token type is not accepted",
+            "typ null",
+        );
+        assert!(!typed_access_token(&null), "the rule passed typ null");
+        // A header jsonwebtoken cannot read (a `typ` that is not a string, or
+        // one named twice) never reaches the rule, on or off: it is refused
+        // as it always was, "claims are malformed" here and
+        // `MalformedToken` from a verifier's screen (below). The rule refuses
+        // each on its own too.
+        for member in [
+            r#""typ":1"#,
+            r#""typ":["at+jwt"]"#,
+            r#""typ":{"t":"at+jwt"}"#,
+            r#""typ":"at+jwt","typ":"at+jwt""#,
+            r#""typ":"at+jwt","\u0074yp":"JWT""#,
+            r#""typ":"JWT","\u0074yp":"at+jwt""#,
+        ] {
+            let token = signed_with_header(&header_with(member), client_claims());
+            for checks in [typed_checks(), client_checks()] {
+                assert_rejected(
+                    checked(&token, &checks),
+                    "claims are malformed",
+                    &format!("header member {member}"),
+                );
+            }
+            assert!(!typed_access_token(&token), "the rule passed {member}");
+        }
+        // The rule's controls: one `typ`, escaped or not, passes it.
+        for member in [r#""typ":"at+jwt""#, r#""\u0074yp":"Application/AT+JWT""#] {
+            let token = signed_with_header(&header_with(member), client_claims());
+            assert!(typed_access_token(&token), "the rule refused {member}");
+        }
+    }
+
+    #[test]
+    fn a_token_another_rule_refuses_keeps_that_rules_reason() {
+        let key = TestKey::primary();
+        let expired = key.mint_with_typ(Some("JWT"), &client_claims().expires_in(-120).build());
+        assert_rejected(
+            checked(&expired, &typed_checks()),
+            "token has expired",
+            "expired and typed JWT",
+        );
+        let whole_seconds = typed_checks().with_integer_time_claims(true);
+        let fractional = key.mint_with_typ(
+            Some("JWT"),
+            &client_claims().claim("iat", json!(1.5)).build(),
+        );
+        assert_rejected(
+            checked(&fractional, &whole_seconds),
+            NOT_WHOLE_SECONDS,
+            "a fractional iat and typed JWT",
+        );
+    }
+
+    #[tokio::test]
+    async fn a_built_verifier_takes_the_access_token_type() {
+        let server = primary_issuer(1).await;
+        let key = TestKey::primary();
+        let jwt = key.mint_with_typ(Some("JWT"), &claims().build());
+        let typed = key.mint_with_typ(Some("at+jwt"), &claims().build());
+
+        let plain = verifier_against(&server);
+        let required = plain.clone().with_access_token_type(true);
+        assert!(!plain.claim_checks().requires_access_token_type());
+        assert!(required.claim_checks().requires_access_token_type());
+        // Only the flag moved: slauth's rules are otherwise as they were.
+        assert_eq!(
+            required
+                .claim_checks()
+                .clone()
+                .with_access_token_type(false),
+            *plain.claim_checks()
+        );
+
+        // The clone made first keeps its own rules (copy on write), and
+        // shares the key cache: one fetch serves all four verifications.
+        plain.verify_bearer(&jwt).await.expect("off: JWT passes");
+        required
+            .verify_bearer(&typed)
+            .await
+            .expect("on: at+jwt passes");
+        match required.verify_bearer(&jwt).await {
+            Err(AuthError::InvalidToken(reason)) => {
+                assert_eq!(reason, "token type is not accepted");
+            }
+            other => panic!("expected the type refused, got {other:?}"),
+        }
+        plain
+            .verify_bearer(&typed)
+            .await
+            .expect("off: at+jwt passes");
+        assert!(!required
+            .clone()
+            .with_access_token_type(false)
+            .claim_checks()
+            .requires_access_token_type());
+    }
+
+    #[tokio::test]
+    async fn for_issuer_and_with_cache_verifiers_apply_the_access_token_type() {
+        let key = TestKey::primary();
+        let jwt = key.mint_with_typ(Some("JWT"), &client_claims().build());
+        let typed = key.mint_with_typ(Some("at+jwt"), &client_claims().build());
+        let server = primary_issuer(2).await;
+        let for_issuer = Verifier::for_issuer(
+            typed_checks(),
+            jwks_url_of(&server),
+            None,
+            reqwest::Client::new(),
+        );
+        let with_cache = Verifier::with_cache(
+            typed_checks(),
+            JwksCache::new(jwks_url_of(&server), reqwest::Client::new()),
+        );
+        for verifier in [for_issuer, with_cache] {
+            verifier
+                .verify_bearer_claims::<Value>(&typed)
+                .await
+                .expect("at+jwt passes");
+            match verifier.verify_bearer_claims::<Value>(&jwt).await {
+                Err(AuthError::InvalidToken(reason)) => {
+                    assert_eq!(reason, "token type is not accepted");
+                }
+                other => panic!("expected the type refused, got {other:?}"),
+            }
+            // A header jsonwebtoken cannot read stops at the screen, before
+            // any lookup, as it always has.
+            let twice = signed_with_header(
+                &header_with(r#""typ":"at+jwt","typ":"at+jwt""#),
+                client_claims(),
+            );
+            assert!(matches!(
+                verifier.verify_bearer_claims::<Value>(&twice).await,
+                Err(AuthError::MalformedToken)
+            ));
+        }
     }
 }
