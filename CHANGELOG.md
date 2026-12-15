@@ -11,6 +11,8 @@ for a consumer's pin.
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-15
+
 ### slauth's RFC 9068 tokens: `at+jwt`, scopes, app name (stridelabs-auth, stridelabs-mcp)
 
 slauth's plan-032 token release types people's access tokens `at+jwt`
