@@ -24,7 +24,7 @@ use serde::Deserialize;
 use crate::error::AuthError;
 
 /// The longest token [`ScreenPolicy::Strict`] looks at, in bytes: 16 KiB.
-/// An access token from Hydra (slauth) is about 1–2 KiB, its RS256 signature
+/// An access token from slauth is about 1–2 KiB, its RS256 signature
 /// alone 342 characters; a longer one is refused before anything in it is
 /// decoded.
 pub const MAX_TOKEN_BYTES: usize = 16 * 1024;

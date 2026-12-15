@@ -116,8 +116,32 @@ impl TestKey {
     /// As [`TestKey::mint`], but stamps a `kid` of the caller's choosing —
     /// including one that names a *different* key.
     pub fn mint_with_kid<T: Serialize>(&self, kid: &str, claims: &T) -> String {
+        self.mint_with_kid_and_typ(kid, Some("JWT"), claims)
+    }
+
+    /// As [`TestKey::mint`], with the header's `typ` set to `typ`, or left
+    /// out for `None` ([`TestKey::mint`] writes `JWT`, jsonwebtoken's
+    /// default).
+    ///
+    /// `Some("at+jwt")` mints an access token typed as slauth types them
+    /// from its plan-032 token release (RFC 9068), which
+    /// [`crate::ClaimChecks::with_access_token_type`] requires; `JWT` is
+    /// what an older release, or an ID token, carries.
+    pub fn mint_with_typ<T: Serialize>(&self, typ: Option<&str>, claims: &T) -> String {
+        self.mint_with_kid_and_typ(self.kid, typ, claims)
+    }
+
+    /// [`TestKey::mint_with_kid`] and [`TestKey::mint_with_typ`] at once: a
+    /// `kid` and a `typ` of the caller's choosing.
+    pub fn mint_with_kid_and_typ<T: Serialize>(
+        &self,
+        kid: &str,
+        typ: Option<&str>,
+        claims: &T,
+    ) -> String {
         let mut header = Header::new(Algorithm::RS256);
         header.kid = Some(kid.to_string());
+        header.typ = typ.map(str::to_owned);
         let key =
             EncodingKey::from_rsa_pem(self.pem.as_bytes()).expect("committed test key parses");
         encode(&header, claims, &key).expect("signing a test token cannot fail")

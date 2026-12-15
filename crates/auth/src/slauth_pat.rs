@@ -94,11 +94,12 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use reqwest::header::{HeaderValue, AUTHORIZATION, CONTENT_LENGTH};
+use reqwest::header::{HeaderValue, AUTHORIZATION, CONTENT_LENGTH, USER_AGENT};
 use reqwest::StatusCode;
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::app_name::AppName;
 use crate::config::{redact_url, SlauthConfig};
 
 /// The prefix of every slauth-issued PAT.
@@ -197,6 +198,7 @@ pub struct PatValidator {
     validate_url: Arc<str>,
     http: reqwest::Client,
     timeout: Duration,
+    app_name: Option<AppName>,
 }
 
 impl fmt::Debug for PatValidator {
@@ -207,6 +209,7 @@ impl fmt::Debug for PatValidator {
             // default headers, and an injected client may carry credentials.
             .field("http", &format_args!("reqwest::Client {{ .. }}"))
             .field("timeout", &self.timeout)
+            .field("app_name", &self.app_name)
             .finish()
     }
 }
@@ -225,6 +228,7 @@ impl PatValidator {
             validate_url: Arc::from(validate_url.into()),
             http,
             timeout: PAT_VALIDATION_TIMEOUT,
+            app_name: None,
         }
     }
 
@@ -255,6 +259,22 @@ impl PatValidator {
         self
     }
 
+    /// Name the app in each validation's `User-Agent`:
+    /// `stridelabs-auth/<version> (<app>)`, set on the request, so it
+    /// replaces whatever the client sets for this request only. None by
+    /// default, and without one the request is built as it always was.
+    #[must_use]
+    pub fn with_app_name(mut self, app: &AppName) -> PatValidator {
+        self.app_name = Some(app.clone());
+        self
+    }
+
+    /// The app this validator names in its requests
+    /// ([`PatValidator::with_app_name`]).
+    pub fn app_name(&self) -> Option<&AppName> {
+        self.app_name.as_ref()
+    }
+
     /// Resolve `pat` to the slauth identity it belongs to.
     ///
     /// See the module docs for every outcome.
@@ -281,14 +301,16 @@ impl PatValidator {
         // Google's, in front of slauth on Cloud Run — answers a `POST`
         // without it with a 411, which made every PAT a 503. hyper keeps
         // a length set here and adds none of its own, so exactly one is sent.
-        let request = self
+        let mut request = self
             .http
             .post(&*self.validate_url)
             .header(AUTHORIZATION, authorization)
             .header(CONTENT_LENGTH, HeaderValue::from_static("0"))
-            .timeout(self.timeout)
-            .build()
-            .map_err(transport_failure)?;
+            .timeout(self.timeout);
+        if let Some(app) = &self.app_name {
+            request = request.header(USER_AGENT, app.user_agent().clone());
+        }
+        let request = request.build().map_err(transport_failure)?;
         let requested = request.url().clone();
         let mut response = self
             .http
@@ -1231,5 +1253,47 @@ mod tests {
             debug.contains(r#""http://slauth.example:8443/api/v1/pat/validate""#),
             "Debug no longer names the endpoint: {debug}"
         );
+    }
+
+    #[tokio::test]
+    async fn an_app_name_sets_the_user_agent_and_none_leaves_the_request_alone() {
+        let ok = || answer(json!({ "valid": true, "identity_id": IDENTITY }));
+        let app = AppName::new("cadence-server").expect("a name");
+        let ours = format!(
+            "stridelabs-auth/{} (cadence-server)",
+            env!("CARGO_PKG_VERSION")
+        );
+        let with_default = reqwest::Client::builder()
+            .user_agent("the-apps-own/1.0")
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("a client");
+
+        // (client, app name, the User-Agent slauth sees)
+        for (http, app_name, expected) in [
+            (reqwest::Client::new(), None, None),
+            (with_default.clone(), None, Some("the-apps-own/1.0")),
+            (reqwest::Client::new(), Some(&app), Some(ours.as_str())),
+            (with_default, Some(&app), Some(ours.as_str())),
+        ] {
+            let server = slauth(ok(), 1).await;
+            let mut validator = PatValidator::new(validate_url(&server), http);
+            if let Some(app) = app_name {
+                validator = validator.with_app_name(app);
+            }
+            assert_eq!(validator.app_name(), app_name);
+            validator.validate(PAT).await.expect("valid");
+            let requests = server.received_requests().await.expect("recording is on");
+            let seen: Vec<Option<&str>> = requests
+                .iter()
+                .map(|request| {
+                    request
+                        .headers
+                        .get("user-agent")
+                        .map(|value| value.to_str().expect("ASCII"))
+                })
+                .collect();
+            assert_eq!(seen, vec![expected], "app name {app_name:?}");
+        }
     }
 }

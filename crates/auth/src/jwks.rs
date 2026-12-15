@@ -162,9 +162,11 @@ use std::time::{Duration, Instant};
 
 use futures_util::future::{BoxFuture, FutureExt as _, Shared};
 use jsonwebtoken::jwk::JwkSet;
+use reqwest::header::{HeaderValue, USER_AGENT};
 use tokio::sync::oneshot;
 use tracing::Instrument as _;
 
+use crate::app_name::AppName;
 use crate::config::redact_url;
 use crate::error::{AuthError, UnusableReason};
 use crate::verify::unusable_kids;
@@ -247,6 +249,8 @@ pub struct JwksCache {
     tuning: Tuning,
     /// [`JwksCache::report_unusable_keys`]: off by default.
     report_unusable: bool,
+    /// [`JwksCache::with_app_name`]: none by default.
+    app_name: Option<AppName>,
     inner: Arc<Inner>,
 }
 
@@ -275,7 +279,8 @@ impl fmt::Debug for JwksCache {
             // default headers, and an injected client may carry credentials.
             .field("http", &format_args!("reqwest::Client {{ .. }}"))
             .field("tuning", &self.tuning)
-            .field("report_unusable_keys", &self.report_unusable);
+            .field("report_unusable_keys", &self.report_unusable)
+            .field("app_name", &self.app_name);
         // `try_lock`: a `Debug` reached while this thread holds the state (a
         // log line formatting the cache) must not deadlock on it.
         match self.inner.state.try_lock() {
@@ -612,6 +617,7 @@ impl JwksCache {
         JwksCache {
             tuning: Tuning::default(),
             report_unusable: false,
+            app_name: None,
             inner: Arc::new(Inner {
                 jwks_url: jwks_url.into(),
                 http,
@@ -683,6 +689,23 @@ impl JwksCache {
     pub fn report_unusable_keys(mut self, report: bool) -> JwksCache {
         self.report_unusable = report;
         self
+    }
+
+    /// Name the app in each fetch's `User-Agent`:
+    /// `stridelabs-auth/<version> (<app>)`, set on the request, so it
+    /// replaces whatever the client sets for this request only. None by
+    /// default, and without one the request is built as it always was.
+    ///
+    /// Applies to the fetches started from here on.
+    #[must_use]
+    pub fn with_app_name(mut self, app: &AppName) -> JwksCache {
+        self.app_name = Some(app.clone());
+        self
+    }
+
+    /// The app this cache names in its fetches ([`JwksCache::with_app_name`]).
+    pub fn app_name(&self) -> Option<&AppName> {
+        self.app_name.as_ref()
     }
 
     /// Whether this cache refuses a kid with no usable key
@@ -884,8 +907,9 @@ impl JwksCache {
             Purpose::Needed => tracing::Span::current(),
             Purpose::RefreshAhead => tracing::Span::none(),
         };
+        let user_agent = self.app_name.as_ref().map(|app| app.user_agent().clone());
         drop(tokio::spawn(
-            run(guard, self.tuning.fetch_timeout).instrument(span),
+            run(guard, self.tuning.fetch_timeout, user_agent).instrument(span),
         ));
         (attempt, retry)
     }
@@ -919,13 +943,13 @@ impl JwksCache {
 }
 
 /// Attempt `guard.id`, on its own task: no caller's cancellation reaches it.
-async fn run(guard: SlotGuard, timeout: Duration) {
+async fn run(guard: SlotGuard, timeout: Duration, user_agent: Option<HeaderValue>) {
     #[cfg(test)]
     guard.inner.panic_if_asked();
     // The unusable kids are worked out here, on the fetch's task and off the
     // lock, once per set and whatever the cache reports now: the setting is
     // read at each lookup, so it can change without a refetch.
-    let result = guard.inner.fetch(timeout).await.map(|set| {
+    let result = guard.inner.fetch(timeout, user_agent).await.map(|set| {
         let unusable = unusable_kids(&set);
         (set, unusable)
     });
@@ -1051,7 +1075,11 @@ impl Inner {
         }
     }
 
-    async fn fetch(&self, timeout: Duration) -> Result<JwkSet, AuthError> {
+    async fn fetch(
+        &self,
+        timeout: Duration,
+        user_agent: Option<HeaderValue>,
+    ) -> Result<JwkSet, AuthError> {
         // Per-request timeout, because a lookup that joined a first attempt
         // waits for it: without a bound, a hanging issuer would hold those
         // lookups until the socket died on its own. reqwest::Client has NO
@@ -1064,10 +1092,11 @@ impl Inner {
         // `AuthError::Jwks` lands in logs — the `http` feature's 500 logs it
         // in full. A JWKS URL is configuration, and configuration can carry a
         // token. The operator knows which issuer they configured.
-        let mut response = self
-            .http
-            .get(&self.jwks_url)
-            .timeout(timeout)
+        let mut request = self.http.get(&self.jwks_url).timeout(timeout);
+        if let Some(user_agent) = user_agent {
+            request = request.header(USER_AGENT, user_agent);
+        }
+        let mut response = request
             .send()
             .await
             .map_err(|err| AuthError::Jwks(format!("fetch failed: {}", err.without_url())))?;

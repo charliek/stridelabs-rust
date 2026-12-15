@@ -15,8 +15,8 @@ The app writes its tools as an rmcp `ServerHandler`. This crate supplies:
   both origin-root well-known paths (one resource per origin: the bare path
   can only name one).
 - **`McpVerifier`**: slauth RS256 JWTs with **audience = the resource URL**
-  (scopes from `scope` and Hydra's `scp`; opt-in, the REST API's claim rules
-  and `scope`-over-`scp` precedence), plus app-verified credentials
+  (scopes from `scope` and `scp`; opt-in, the REST API's claim rules,
+  `scope`-over-`scp` precedence and `typ: at+jwt`), plus app-verified credentials
   selected by prefix (`CredentialVerifier`: slauth `slp_live_` PATs, the
   app's own API tokens). An issuer outage is `Unavailable` (503), never a
   rejection.
@@ -204,7 +204,7 @@ construction. Then: `sub` non-empty; scopes = the union of `scope` and
 `Principal`'s `Debug` never prints the email or name.
 
 `McpVerifier::new` keeps `Verifier::new`'s time rules: a 60 s leeway on
-`exp`, `nbf` not checked. Two opt-ins, both off by default:
+`exp`, `nbf` not checked. Three opt-ins, all off by default:
 
 - **The REST API's claim rules.** `McpVerifier::with_cache(&resource,
   checks, cache)` is `Verifier::with_cache` for the MCP endpoint: the
@@ -225,7 +225,21 @@ construction. Then: `sub` non-empty; scopes = the union of `scope` and
   reads `scope` when the token carries it (even empty) and `scp` only when
   it does not, as fastmcp does; the default, `ScopeSource::Union`, grants
   both. Under either, a malformed `scope` or `scp` is a `401`, and `null`
-  counts as absent.
+  counts as absent. `ScopeSource` is stridelabs-auth's (re-exported here),
+  so a REST API reads scopes with the same code.
+- **`typ: at+jwt`.** `.with_access_token_type(true)`, on either
+  constructor's verifier, or `.with_access_token_type(true)` on the checks
+  given to `with_cache`, refuses a JWT whose header does not type it as an
+  access token (RFC 9068): a `401`. Turn it on only once slauth's plan-032
+  token release is the only slauth running everywhere this endpoint trusts,
+  plus one access-token lifetime (stridelabs-auth's README says why). It
+  never reaches a credential routed by prefix: an app that verifies slauth
+  JWTs itself behind `with_credential` sets it on its own `ClaimChecks`.
+
+To name the app in the key fetches' `User-Agent`, build the verifier with
+`with_cache` over a `JwksCache` given `.with_app_name(&app)`;
+`resource.claim_checks().with_nbf_validation(false)` keeps `new`'s rules
+exactly.
 
 ```rust
 use std::time::Duration;
@@ -593,7 +607,9 @@ are one call each: `.expires_in(-3600)` (`McpVerifier::new` allows 60 s of
 leeway, so a token a few seconds past `exp` still verifies; under
 `with_cache` and a zero leeway, `expires_in(-1)` is refused),
 `.signed_by_untrusted_key()`, `.claim("aud", json!("other"))`,
-`.subject("")`.
+`.subject("")`. A token is typed `JWT` unless `.typ("at+jwt")` types it as
+slauth's are from its plan-032 token release (`.without_typ()` leaves `typ`
+out): what a verifier under `with_access_token_type(true)` needs.
 
 Offline doubles for the rest: `MemoryLimiter::new(..).with_clock(|| t)` (or
 `from_limits`, for a day window) pins the windows (and
