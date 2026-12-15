@@ -52,9 +52,10 @@ pub enum ScopeSource {
     /// always granted, and the default.
     #[default]
     Union,
-    /// `scope` when the token carries it, else `scp`: the precedence of RFC
-    /// 9068, and the one fastmcp (so a Python MCP server built on it)
-    /// applies. A `scope` that is present but empty grants nothing, whatever
+    /// `scope` when the token carries it, else `scp`: this crate's
+    /// compatibility rule for an issuer moving from `scp` to RFC 9068's
+    /// `scope`, and the precedence fastmcp (so a Python MCP server built on
+    /// it) applies. A `scope` that is present but empty grants nothing, whatever
     /// `scp` holds. Never more than [`ScopeSource::Union`] grants: for a
     /// token carrying both, a scope only `scp` names is not granted.
     ///

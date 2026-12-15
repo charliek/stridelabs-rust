@@ -179,9 +179,11 @@ follow it; none changes anything for a consumer that does not use it.
 
 - **Require `typ: at+jwt`.** `ClaimChecks::with_access_token_type(true)`
   refuses a token whose header `typ` is not `at+jwt` or `application/at+jwt`
-  (ignoring ASCII case), is missing, is not a string, or is named twice:
+  (ignoring ASCII case), or is missing or `null`:
   `AuthError::InvalidToken("token type is not accepted")`, after every other
-  check. It is what refuses a user's ID token presented as a bearer token.
+  check. A `typ` of another JSON type, or one named twice, is a header
+  jsonwebtoken cannot read, refused as before whether or not this is on
+  (`AuthError::MalformedToken` from a verifier). It is what refuses a user's ID token presented as a bearer token.
   `Verifier::with_access_token_type(true)` sets it on a built verifier (the
   way for `Verifier::new`), and `stridelabs-mcp`'s
   `McpVerifier::with_access_token_type` likewise. **Off by default; turn it on
@@ -219,7 +221,7 @@ let verifier = Verifier::with_cache(
     checks,
     JwksCache::new(&config.jwks_url, http.clone()).with_app_name(&app),
 );
-let pats = PatValidator::new(&config.pat_validate_url, no_redirects).with_app_name(&app);
+let pats = PatValidator::from_config(&config, no_redirects).map(|pats| pats.with_app_name(&app));
 ```
 
 ### Tokens from another issuer: `Verifier::for_issuer`

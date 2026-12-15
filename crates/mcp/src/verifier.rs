@@ -332,8 +332,9 @@ impl McpVerifier {
     /// [`McpVerifier::with_cache`] one can take it in its checks instead.
     ///
     /// Off by default. Turn it on only once every slauth this endpoint
-    /// trusts types its access tokens, plus one token lifetime
-    /// ([`ClaimChecks::with_access_token_type`] says why). A credential
+    /// trusts types its access tokens, plus one access-token lifetime and
+    /// this verifier's leeway ([`ClaimChecks::with_access_token_type`] says
+    /// why). A credential
     /// routed by prefix ([`McpVerifier::with_credential`]) is the app's, and
     /// this never reaches it.
     #[must_use]

@@ -2471,15 +2471,22 @@ async fn an_app_name_sets_the_user_agent_and_none_leaves_the_request_alone() {
         assert_eq!(cache.app_name(), app_name);
         cache.jwks_for_kid(PRIMARY_KID).await.expect("the set");
         let requests = server.received_requests().await.expect("recording is on");
-        let seen: Vec<Option<&str>> = requests
+        // Every value, so a duplicated header shows.
+        let seen: Vec<Vec<&str>> = requests
             .iter()
             .map(|request| {
                 request
                     .headers
-                    .get("user-agent")
+                    .get_all("user-agent")
+                    .iter()
                     .map(|value| value.to_str().expect("ASCII"))
+                    .collect()
             })
             .collect();
-        assert_eq!(seen, vec![expected], "app name {app_name:?}");
+        assert_eq!(
+            seen,
+            vec![Vec::from_iter(expected)],
+            "app name {app_name:?}"
+        );
     }
 }

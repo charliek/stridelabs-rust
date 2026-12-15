@@ -232,7 +232,8 @@ construction. Then: `sub` non-empty; scopes = the union of `scope` and
   given to `with_cache`, refuses a JWT whose header does not type it as an
   access token (RFC 9068): a `401`. Turn it on only once slauth's plan-032
   token release is the only slauth running everywhere this endpoint trusts,
-  plus one access-token lifetime (stridelabs-auth's README says why). It
+  plus one access-token lifetime and the verifier's leeway (16 minutes
+  today; stridelabs-auth's README says why). It
   never reaches a credential routed by prefix: an app that verifies slauth
   JWTs itself behind `with_credential` sets it on its own `ClaimChecks`.
 

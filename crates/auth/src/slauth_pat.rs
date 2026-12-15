@@ -1284,16 +1284,23 @@ mod tests {
             assert_eq!(validator.app_name(), app_name);
             validator.validate(PAT).await.expect("valid");
             let requests = server.received_requests().await.expect("recording is on");
-            let seen: Vec<Option<&str>> = requests
+            // Every value, so a duplicated header shows.
+            let seen: Vec<Vec<&str>> = requests
                 .iter()
                 .map(|request| {
                     request
                         .headers
-                        .get("user-agent")
+                        .get_all("user-agent")
+                        .iter()
                         .map(|value| value.to_str().expect("ASCII"))
+                        .collect()
                 })
                 .collect();
-            assert_eq!(seen, vec![expected], "app name {app_name:?}");
+            assert_eq!(
+                seen,
+                vec![Vec::from_iter(expected)],
+                "app name {app_name:?}"
+            );
         }
     }
 }

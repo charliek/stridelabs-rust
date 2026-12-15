@@ -163,8 +163,8 @@ async fn profile_accepts_the_access_token() {
     // Where both are present, they say the same thing.
     if !claims["scope"].is_null() && !claims["scp"].is_null() {
         assert_eq!(
-            ScopeSource::Union.scopes(claim("scope"), claim("scp")),
-            scopes,
+            ScopeSource::Union.scopes(claim("scope"), None),
+            ScopeSource::Union.scopes(None, claim("scp")),
             "scope {} and scp {} differ",
             claims["scope"],
             claims["scp"]

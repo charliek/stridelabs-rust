@@ -255,12 +255,16 @@ impl ClaimChecks {
     /// ([`Verifier::with_access_token_type`] turns it on for a built
     /// verifier).
     ///
-    /// On, any other header is refused, as [`AuthError::InvalidToken`]
-    /// ("token type is not accepted"): `typ: JWT` (an ID token, or an access
-    /// token from an issuer that does not type them), no `typ`, a `typ` that
-    /// is not a string, and a header naming `typ` twice. The check runs
-    /// after every other one, so a token another rule refuses keeps that
-    /// rule's reason.
+    /// On, any other `typ` is refused, as [`AuthError::InvalidToken`]
+    /// ("token type is not accepted"): `JWT` (an ID token, or an access
+    /// token from an issuer that does not type them), none at all, or
+    /// `null`. A header jsonwebtoken itself cannot read (a `typ` that is
+    /// another JSON type, or one named twice) never gets this far, on or
+    /// off: a verifier refuses it as [`AuthError::MalformedToken`] before
+    /// the key lookup, and [`Verifier::claims_with_jwks_checked`] as
+    /// [`AuthError::InvalidToken`] ("claims are malformed"); the rule would
+    /// refuse it too. The check runs after every other one, so a token
+    /// another rule refuses keeps that rule's reason.
     ///
     /// **When to turn it on:** only once every issuer this service trusts
     /// types its access tokens. slauth does from its plan-032 token release;
@@ -4394,8 +4398,20 @@ mod tests {
                 &format!("typ {typ:?}"),
             );
         }
+        // `null` reaches the rule, which refuses it.
+        let null = signed_with_header(&header_with(r#""typ":null"#), client_claims());
+        assert_rejected(
+            checked(&null, &typed_checks()),
+            "token type is not accepted",
+            "typ null",
+        );
+        assert!(!typed_access_token(&null), "the rule passed typ null");
+        // A header jsonwebtoken cannot read (a `typ` that is not a string, or
+        // one named twice) never reaches the rule, on or off: it is refused
+        // as it always was, "claims are malformed" here and
+        // `MalformedToken` from a verifier's screen (below). The rule refuses
+        // each on its own too.
         for member in [
-            r#""typ":null"#,
             r#""typ":1"#,
             r#""typ":["at+jwt"]"#,
             r#""typ":{"t":"at+jwt"}"#,
@@ -4404,11 +4420,13 @@ mod tests {
             r#""typ":"JWT","\u0074yp":"at+jwt""#,
         ] {
             let token = signed_with_header(&header_with(member), client_claims());
-            // Whether jsonwebtoken's own header parse or this rule refuses
-            // it, it never passes...
-            let result = checked(&token, &typed_checks());
-            assert!(result.is_err(), "header member {member} accepted");
-            // ...and the rule refuses it on its own.
+            for checks in [typed_checks(), client_checks()] {
+                assert_rejected(
+                    checked(&token, &checks),
+                    "claims are malformed",
+                    &format!("header member {member}"),
+                );
+            }
             assert!(!typed_access_token(&token), "the rule passed {member}");
         }
         // The rule's controls: one `typ`, escaped or not, passes it.
@@ -4510,6 +4528,16 @@ mod tests {
                 }
                 other => panic!("expected the type refused, got {other:?}"),
             }
+            // A header jsonwebtoken cannot read stops at the screen, before
+            // any lookup, as it always has.
+            let twice = signed_with_header(
+                &header_with(r#""typ":"at+jwt","typ":"at+jwt""#),
+                client_claims(),
+            );
+            assert!(matches!(
+                verifier.verify_bearer_claims::<Value>(&twice).await,
+                Err(AuthError::MalformedToken)
+            ));
         }
     }
 }

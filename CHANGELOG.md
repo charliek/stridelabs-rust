@@ -21,11 +21,11 @@ default: a consumer that changes nothing verifies exactly as before.** The
 workspace version moves to 0.13.0.
 
 - **Require `typ: at+jwt`** (stridelabs-auth). `ClaimChecks::with_access_token_type(bool)`
-  and `requires_access_token_type()`. On, the header's `typ` must be present,
-  a JSON string named once, and `at+jwt` or `application/at+jwt` ignoring
-  ASCII case; anything else, `JWT` included, is
-  `AuthError::InvalidToken("token type is not accepted")`, checked after every
-  other claim rule. It refuses a user's ID token presented as a bearer token.
+  and `requires_access_token_type()`. On, the header's `typ` must be
+  `at+jwt` or `application/at+jwt`, ignoring ASCII case; `JWT`, none or
+  `null` is `AuthError::InvalidToken("token type is not accepted")`, checked
+  after every other claim rule. (A `typ` of another JSON type, or named twice,
+  is a header jsonwebtoken already refuses, on or off.) It refuses a user's ID token presented as a bearer token.
   `Verifier::with_access_token_type(bool)` sets it on a built verifier (the
   way for `Verifier::new`), and `McpVerifier::with_access_token_type(bool)`
   (stridelabs-mcp) on an MCP verifier; `McpVerifier::with_cache` also takes it
