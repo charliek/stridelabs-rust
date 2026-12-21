@@ -108,6 +108,8 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::app_name::AppName;
+#[cfg(feature = "introspection")]
+use crate::config::redact_issuer;
 use crate::config::{redact_url, SlauthConfig};
 #[cfg(feature = "introspection")]
 use crate::introspection::Introspector;
@@ -292,7 +294,8 @@ impl fmt::Debug for PatValidator {
                 audience,
             } => debug
                 .field("introspector", introspector)
-                .field("audience", audience),
+                // An audience can be a URL, printed as an issuer is.
+                .field("audience", &redact_issuer(audience)),
         };
         debug.finish()
     }
@@ -355,7 +358,8 @@ impl PatValidator {
     /// Replace the timeout ([`PAT_VALIDATION_TIMEOUT`] by default).
     ///
     /// For tests, so a slow slauth can be simulated without a 5 s wait; the
-    /// default is the contract.
+    /// default is the contract. An introspecting validator's can only be
+    /// shortened.
     #[must_use]
     pub fn with_timeout(mut self, timeout: Duration) -> PatValidator {
         match &mut self.method {

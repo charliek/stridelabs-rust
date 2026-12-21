@@ -29,7 +29,9 @@ and gets the same answers.** The workspace version moves to 0.14.0.
   in the graph; no error or `Debug` holds the key or an assertion.
 - **`Introspector`** (stridelabs-auth, new feature `introspection`).
   `Introspector::new(endpoint, client, signer)`: one request per call, a fresh
-  assertion each time, 5 s for the whole call, at most 16 KiB of answer.
+  assertion each time, 5 s for the whole call, at most 16 KiB of answer. The
+  body can't be replayed, so neither the client's retry policy nor a 307 sends
+  the token or the assertion twice.
 - **`PatValidator::introspecting(introspector, audience)`** (feature
   `introspection`). `active: false` is `Rejected`; anything but a well-formed
   200 for the right issuer and audience is `Unavailable`, a 400 or 401 (this

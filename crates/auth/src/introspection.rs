@@ -33,14 +33,18 @@
 //! still `Ok`: slauth judged the token by its own clock.
 //! [`ValidatedPat::cache_deadline`] is then in the past, so it is not cached.
 //!
-//! # The client must follow no redirects
+//! # The token and the assertion are sent once
 //!
-//! Build it with `reqwest::redirect::Policy::none()`. A following client
-//! would re-send the token and the assertion wherever a 307 or 308 points.
-//! An answer from any URL but the one asked is refused, but by then they
-//! have been sent; and a redirect that ends where it began can't be seen at
-//! all ([`crate::slauth_pat`] says more). Nor may the client set a default
-//! `Authorization` header: slauth refuses an assertion sent beside one.
+//! The request's body can't be replayed, so nothing in the injected client
+//! sends it again: not a retry policy (slauth would refuse the spent
+//! assertion), and not a 307 or 308 it follows.
+//!
+//! **Still build the client with `reqwest::redirect::Policy::none()`.** A
+//! following client turns a 301, 302 or 303 into a `GET` without the body. An
+//! answer from any URL but the one asked is refused, but a redirect that ends
+//! where it began can't be seen ([`crate::slauth_pat`] says more). Nor may
+//! the client set a default `Authorization` header: slauth refuses an
+//! assertion sent beside one.
 //!
 //! # Never the token, never the URL
 //!
@@ -52,7 +56,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use reqwest::header::USER_AGENT;
+use reqwest::header::{HeaderValue, CONTENT_TYPE, USER_AGENT};
 use reqwest::StatusCode;
 use serde_json::{Map, Value};
 use uuid::Uuid;
@@ -122,11 +126,12 @@ impl Introspector {
         self
     }
 
-    /// Replace the timeout ([`INTROSPECTION_TIMEOUT`] by default). For
-    /// tests, so a slow slauth can be simulated without a 5 s wait.
+    /// Shorten the timeout. One longer than [`INTROSPECTION_TIMEOUT`], the
+    /// default, is cut to it. For tests, so a slow slauth can be simulated
+    /// without a 5 s wait.
     #[must_use]
     pub fn with_timeout(mut self, timeout: Duration) -> Introspector {
-        self.timeout = timeout;
+        self.timeout = timeout.min(INTROSPECTION_TIMEOUT);
         self
     }
 
@@ -158,12 +163,23 @@ impl Introspector {
             PatValidationError::unavailable(SERVICE_ERROR)
         })?;
         let [assertion_type, assertion] = assertion.form_params();
-        // One deadline for the whole exchange, body included: the injected
-        // client may set none.
+        let form = serde_urlencoded::to_string([("token", token), assertion_type, assertion])
+            .map_err(|_| {
+                tracing::error!("encoding the slauth introspection request failed");
+                PatValidationError::unavailable(SERVICE_ERROR)
+            })?;
+        // `Body::wrap`, not `.form(..)` or a plain string: reqwest can't clone
+        // a wrapped body, so the client's retry and redirect policies can't
+        // send this one twice. One deadline for the whole exchange, body
+        // included: the injected client may set none.
         let mut request = self
             .http
             .post(&*self.endpoint)
-            .form(&[("token", token), assertion_type, assertion])
+            .header(
+                CONTENT_TYPE,
+                HeaderValue::from_static("application/x-www-form-urlencoded"),
+            )
+            .body(reqwest::Body::wrap(form))
             .timeout(self.timeout);
         if let Some(app) = &self.app_name {
             request = request.header(USER_AGENT, app.user_agent().clone());

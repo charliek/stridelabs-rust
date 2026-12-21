@@ -24,9 +24,10 @@ http = ["dep:stridelabs-http", "dep:anyhow"]
 # jsonwebtoken already brings, so no crate joins the graph.
 client-assertion = ["dep:aws-lc-rs"]
 # `Introspector` and `PatValidator::introspecting`: RFC 7662 introspection of
-# PATs as this app. `form` encodes the request (serde_urlencoded); no TLS
-# feature, as ever: the client is the consumer's.
-introspection = ["client-assertion", "reqwest/form"]
+# PATs as this app. serde_urlencoded, not reqwest's `form`, which is the same
+# encoder but makes a body the client could send twice. No TLS feature, as
+# ever: the client is the consumer's.
+introspection = ["client-assertion", "dep:serde_urlencoded"]
 # Offline JWT minting against two committed throwaway keypairs, for consumers'
 # tests. Enables jsonwebtoken's PEM machinery (`use_pem` → pem + simple_asn1 +
 # ~11 transitive crates), which ONLY minting needs — verification decodes keys
@@ -74,11 +75,14 @@ http = { workspace = true, optional = true }
 stridelabs-http = { workspace = true, optional = true }
 anyhow = { workspace = true, optional = true }
 aws-lc-rs = { workspace = true, optional = true }
+serde_urlencoded = { workspace = true, optional = true }
 
 [dev-dependencies]
 # `net` and `io-util`: a server that stalls halfway through its body.
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "io-util"] }
 wiremock = { workspace = true }
+# `form`, for the tests that post an assertion by hand.
+reqwest = { workspace = true, features = ["form"] }
 # The `http` feature's tests assert on `StatusCode`, but that feature enables
 # `stridelabs-http`, not the `http` types crate — and dev-dependencies cannot
 # be feature-gated. Without this line `--features http` fails to compile (CI

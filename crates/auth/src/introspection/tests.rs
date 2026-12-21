@@ -401,9 +401,21 @@ async fn a_body_that_stalls_is_cut_off_at_the_deadline() {
 }
 
 #[test]
-fn the_default_deadline_is_five_seconds() {
+fn the_deadline_is_five_seconds_and_can_only_be_shortened() {
     let introspector = Introspector::new("http://slauth.test", no_redirects(), client().signer);
     assert_eq!(introspector.timeout, Duration::from_secs(5));
+    for (given, held) in [(60_000, 5_000), (5_000, 5_000), (100, 100)] {
+        let introspector = introspector
+            .clone()
+            .with_timeout(Duration::from_millis(given));
+        assert_eq!(introspector.timeout, Duration::from_millis(held));
+        // Through a validator, the same.
+        let validator = PatValidator::introspecting(introspector, AUDIENCE)
+            .with_timeout(Duration::from_millis(given));
+        let debug = format!("{validator:?}");
+        let held = format!("timeout: {:?}", Duration::from_millis(held));
+        assert!(debug.contains(&held), "{debug}");
+    }
 }
 
 #[tokio::test]
@@ -421,15 +433,21 @@ async fn an_unreachable_slauth_is_unavailable() {
 }
 
 /// A redirect whose target would say `active`. With the client the docs ask
-/// for, the target never hears of it; with a following client the answer is
-/// still refused.
+/// for, the target never hears of it. A following client can't re-send the
+/// body on a 307, and on a 303 it asks without one and is refused.
 #[tokio::test]
 async fn a_redirect_is_never_an_answer() {
-    for (http, followed) in [(no_redirects(), 0), (reqwest::Client::new(), 1)] {
+    for (status, http, followed) in [
+        (307, no_redirects(), 0),
+        (303, no_redirects(), 0),
+        (307, reqwest::Client::new(), 0),
+        (308, reqwest::Client::new(), 0),
+        (303, reqwest::Client::new(), 1),
+    ] {
         let client = client();
         let server = MockServer::start().await;
         Mock::given(path(PATH))
-            .respond_with(ResponseTemplate::new(307).insert_header("location", "/elsewhere"))
+            .respond_with(ResponseTemplate::new(status).insert_header("location", "/elsewhere"))
             .expect(1)
             .mount(&server)
             .await;
@@ -463,6 +481,70 @@ async fn every_call_signs_an_assertion_of_its_own() {
     for _ in 0..5 {
         assert!(introspector.introspect(PAT, AUDIENCE).await.is_ok());
     }
+}
+
+/// A client told to retry what slauth answers when it is busy: the assertion
+/// is spent by then, so the request must not go out again.
+#[tokio::test]
+async fn a_clients_retry_policy_does_not_resend_the_assertion() {
+    let retrying = || {
+        let policy = reqwest::retry::for_host("127.0.0.1")
+            .max_retries_per_request(2)
+            .classify_fn(|exchange| match exchange.status() {
+                Some(StatusCode::SERVICE_UNAVAILABLE) => exchange.retryable(),
+                _ => exchange.success(),
+            });
+        reqwest::Client::builder()
+            .retry(policy)
+            .build()
+            .expect("a client builds")
+    };
+    let client = client();
+    let server = slauth(&client, ResponseTemplate::new(503), 1).await;
+    let endpoint = format!("{}{PATH}", server.uri());
+    let introspector = Introspector::new(endpoint.clone(), retrying(), client.signer.clone());
+    assert_eq!(
+        introspector.introspect(PAT, AUDIENCE).await,
+        Err(service_error())
+    );
+    server.verify().await;
+
+    // The policy is a real one: it re-sends a body that can be cloned.
+    let server = MockServer::start().await;
+    Mock::given(path(PATH))
+        .respond_with(ResponseTemplate::new(503))
+        .expect(2..)
+        .mount(&server)
+        .await;
+    retrying()
+        .post(format!("{}{PATH}", server.uri()))
+        .form(&[("token", PAT)])
+        .send()
+        .await
+        .expect("answers");
+}
+
+/// A body reqwest can't clone still states its length, once: Google's front
+/// end answers a `POST` without one with a 411.
+#[tokio::test]
+async fn the_request_is_a_form_that_states_its_length() {
+    let client = client();
+    let server = slauth(&client, ok(active()), 1).await;
+    introspector(&server, &client)
+        .introspect(PAT, AUDIENCE)
+        .await
+        .expect("active");
+    let request = &server.received_requests().await.expect("recording")[0];
+    let values = |name: &str| -> Vec<&str> {
+        let values = request.headers.get_all(name).iter();
+        values.map(|value| value.to_str().expect("text")).collect()
+    };
+    assert_eq!(values("content-length"), [request.body.len().to_string()]);
+    assert!(values("transfer-encoding").is_empty());
+    assert_eq!(
+        values("content-type"),
+        ["application/x-www-form-urlencoded"]
+    );
 }
 
 /// The control for the fake itself: it refuses an assertion shown twice.
@@ -732,6 +814,15 @@ fn a_validators_debug_names_the_audience_and_redacts_the_endpoint() {
         no_redirects(),
         client().signer,
     );
+    let secret = "https://user:CANARY@my-app.example.com/mcp?key=CANARY";
+    let validator = PatValidator::introspecting(introspector.clone(), secret);
+    assert_eq!(
+        validator.expected_audience(),
+        Some(secret),
+        "compared whole"
+    );
+    let debug = format!("{validator:?}");
+    assert!(!debug.contains("CANARY"), "{debug}");
     let debug = format!("{:?}", PatValidator::introspecting(introspector, AUDIENCE));
     assert!(!debug.contains("CANARY"), "{debug}");
     assert!(

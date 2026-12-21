@@ -26,7 +26,7 @@ none** (see "The tokio runtime" below).
 | `axum` | off | `bearer_token(&Parts)`, via the `http` types crate |
 | `http` | off | `From<AuthError> for stridelabs_http::AppError` |
 | `client-assertion` | off | `AssertionSigner`: this app's identity at slauth, as signed `private_key_jwt` client assertions, via `aws-lc-rs` (already in the graph through jsonwebtoken) |
-| `introspection` | off | `Introspector` and `PatValidator::introspecting`: slauth PATs by RFC 7662 introspection, as this app. Implies `client-assertion`; adds reqwest's `form` (`serde_urlencoded`) |
+| `introspection` | off | `Introspector` and `PatValidator::introspecting`: slauth PATs by RFC 7662 introspection, as this app. Implies `client-assertion`; adds `serde_urlencoded` |
 | `test-support` | off | `test_support` — offline JWT minting against two committed throwaway keypairs |
 
 Two of those names are unavoidably confusing, so: **`http` means the
@@ -41,8 +41,8 @@ machinery (~13 transitive crates), which only offline minting needs.
 Verification decodes keys from the JWKS, never from PEM, so put the feature in
 `dev-dependencies` and release graphs never see it.
 
-**No TLS, in any feature.** The crate's `reqwest` (0.13) has `json` (and
-`form`, with `introspection`) and nothing else: it never builds a client outside its own tests —
+**No TLS, in any feature.** The crate's `reqwest` (0.13) has `json` and
+nothing else: it never builds a client outside its own tests —
 `Verifier::new` and `JwksCache::new` take yours — so the TLS stack, and with
 it the process's rustls crypto provider, is your choice. To fetch an
 `https://` JWKS, enable a TLS feature on your own `reqwest` 0.13 (`rustls`:
@@ -841,7 +841,7 @@ use stridelabs_auth::{AppName, AssertionSigner, Introspector, PatValidator};
 // Once, at startup. The private key is the PKCS#8 PEM that
 // `slauth admin client-key new` wrote, from the app's secret store.
 let signer = AssertionSigner::from_pkcs8_pem(
-    "imgmcp-server",                    // the resource server's id at slauth
+    "slaudio-server",                   // the resource server's id at slauth
     "https://auth.stridelabs.ai",       // exactly discovery's `issuer`
     &config.slauth_client_key,
 )?;
@@ -852,7 +852,7 @@ let no_redirects = reqwest::Client::builder()
     .redirect(reqwest::redirect::Policy::none())
     .build()?;
 let introspector = Introspector::new(&config.slauth_introspection_url, no_redirects, signer)
-    .with_app_name(&AppName::new("imgmcp")?);
+    .with_app_name(&AppName::new("slaudio")?);
 
 // One validator per surface, each with the audience that surface goes by.
 let rest = PatValidator::introspecting(introspector.clone(), "slaudio");
@@ -878,8 +878,10 @@ the identity, `expires_at` (Unix seconds, if the PAT expires) and `scope`.
   host's clock.
 - Every request signs a new assertion, good once and for 60 s, always with the
   key's `kid`. An answer is one request: nothing here retries.
-- **With a client that follows redirects, a 307 or 308 re-sends the token and
-  the assertion to wherever it points** before the answer is refused.
+- **The token and the assertion are sent once**: the request's body can't be
+  replayed, so neither the client's retry policy nor a 307 sends it again.
+  Build the client to follow no redirects all the same, as above.
+- `with_timeout` only shortens the 5 s.
 - **Your own cache** (apps on `stridelabs-mcp` get this from
   `SlauthPatCredential`): read the clock before calling `resolve`, and store the
   answer until `pat.cache_deadline(asked_at, ttl)`: the TTL cut to 300 s
