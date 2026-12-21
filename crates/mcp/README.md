@@ -463,6 +463,41 @@ against late writes (given that the instances sharing a cache keep their
 clocks in step: the expiry is a wall-clock time). Shorten the TTL if that
 window matters more than slauth's load.
 
+#### An introspecting validator
+
+`PatValidator::new` passes any valid PAT, whoever holds it. Build the validator
+with `PatValidator::introspecting` (stridelabs-auth's `introspection` feature,
+turned on by the app on its own `stridelabs-auth` dependency) and slauth
+answers for this app: a PAT whose holder may not use it is a `401`.
+
+```rust
+let pats = SlauthPatCredential::new(
+    // stridelabs-auth's README builds the introspector.
+    PatValidator::introspecting(introspector, resource.url()),   // the audience
+    ["image:generate"],
+)
+.with_cache(RedisPatCache::new(redis.clone(), "imgmcp:pat:introspect"));   // a NEW prefix
+```
+
+With one, and only with one:
+
+- **The scope narrows the ceiling.** The principal gets the ceiling scopes the
+  answer's `scope` also names; an empty `scope` grants nothing, none at all
+  leaves the ceiling as it is. slauth's PATs carry none today.
+- **A cached answer lives at most 300 s**
+  (`stridelabs_auth::INTROSPECTION_CACHE_MAX_TTL`), whatever `with_cache_ttl`
+  says, and never past the PAT's expiry. That is how long a revoked PAT, a
+  person who lost the app or a disabled account keeps working here.
+- **Its entries are its own.** A `CachedIntrospection` keeps the scope, under
+  `introspected_pat_cache_key`, a digest of the token and the audience.
+  `RedisPatCache` stores `i1:{uuid}:{expires_at}[:{scope}]`. Neither path reads
+  the other's entries, and no audience another's.
+- **Change the cache's prefix when you switch**, so the old rule's entries and
+  the new one's never share a namespace.
+- **Your own `PatCache`** needs `get_introspection` and `set_introspection`.
+  Without them it still compiles, and is skipped with a warning: every PAT is
+  introspected afresh.
+
 ### Redis (feature `redis`)
 
 `RedisRateLimiter::new(handle, limits, prefix)` (per-minute ceilings) or
@@ -616,7 +651,8 @@ Offline doubles for the rest: `MemoryLimiter::new(..).with_clock(|| t)` (or
 `from_limits`, for a day window) pins the windows (and
 `RedisRateLimiter::with_clock` for a live Redis test); any
 `PatCache` (an in-memory map) stands in for Redis; a wiremock answering
-`POST /api/v1/pat/validate` stands in for slauth. `tests/` here has worked
+`POST /api/v1/pat/validate` (or `POST /oauth2/introspect`, for an introspecting
+validator) stands in for slauth. `tests/` here has worked
 examples of each, and `PARITY.md` maps the Python package's tests onto them.
 
 ## Not included

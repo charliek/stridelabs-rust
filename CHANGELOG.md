@@ -11,6 +11,57 @@ for a consumer's pin.
 
 ## [Unreleased]
 
+### slauth PATs by introspection, as this app (stridelabs-auth, stridelabs-mcp)
+
+slauth's `/api/v1/pat/validate` passes any valid PAT, whether or not its holder
+may use the app that asks (stridelabs-ai/slauth#198). slauth v2026.12.21 adds
+RFC 7662 introspection, which answers for the asking app, authenticated by a
+signed client assertion (its plan 033). This release adds the app's side.
+**Everything is opt-in: a consumer that changes nothing sends the same requests
+and gets the same answers.** The workspace version moves to 0.14.0.
+
+- **`AssertionSigner`** (stridelabs-auth, new feature `client-assertion`).
+  `from_pkcs8_pem(client_id, issuer, pem)` or `from_pkcs8_der`, for an
+  unencrypted PKCS#8 key, Ed25519 or P-256, as `slauth admin client-key new`
+  writes. `sign()` makes a `ClientAssertion`, good for one request and for
+  60 s, always with the `kid`; `form_params()` gives its two form fields.
+  `thumbprint()` is that `kid`: log it at boot. Signs with aws-lc-rs, already
+  in the graph; no error or `Debug` holds the key or an assertion.
+- **`Introspector`** (stridelabs-auth, new feature `introspection`).
+  `Introspector::new(endpoint, client, signer)`: one request per call, a fresh
+  assertion each time, 5 s for the whole call, at most 16 KiB of answer.
+- **`PatValidator::introspecting(introspector, audience)`** (feature
+  `introspection`). `active: false` is `Rejected`; anything but a well-formed
+  200 for the right issuer and audience is `Unavailable`, a 400 or 401 (this
+  app failing to authenticate) included. **It never falls back to
+  `/api/v1/pat/validate`.**
+- **`PatValidator::resolve`** returns a `ValidatedPat`: the identity,
+  `expires_at` and `scope` (both `None` from the validate endpoint). `validate`
+  is unchanged. `ValidatedPat::cache_deadline(asked_at, ttl)` is how long an app
+  with its own cache may keep an introspected answer: at most 300 s
+  (`INTROSPECTION_CACHE_MAX_TTL`), never past the expiry.
+  `PatValidator::expected_audience()` tells the two kinds apart.
+- **`SlauthPatCredential`** (stridelabs-mcp) takes either validator. Over an
+  introspecting one, the answer's scope narrows the ceiling, and a cached
+  answer ends at the earliest of the TTL, 300 s and the PAT's expiry. Those
+  entries are a type of their own, `CachedIntrospection`, under
+  `introspected_pat_cache_key` (a digest of token and audience).
+- **`PatCache`** gains `get_introspection` and `set_introspection`, with default
+  bodies that fail: an existing implementation compiles and behaves as before,
+  and over an introspecting validator is skipped with a warning until it
+  implements them. `RedisPatCache` does.
+- **CI** builds and lints `stridelabs-auth` one feature at a time.
+
+**Taking this release in an app that takes PATs:** bump the tag, and nothing
+changes. To switch, once slauth holds the app's public key for that
+environment: turn on `introspection`; build one `AssertionSigner` and
+`Introspector` (on a client that follows no redirects) and log the thumbprint;
+build a `PatValidator::introspecting` per surface with the audience that
+surface goes by; **change the PAT cache's prefix**; and test that a PAT from a
+person without the app is a 401, and an introspection failure the app's outage
+status. After the switch, a slauth rolled back below the release holding the
+key makes the app's uncached PAT checks outages.
+
 ## [0.13.0] - 2026-12-15
 
 ### slauth's RFC 9068 tokens: `at+jwt`, scopes, app name (stridelabs-auth, stridelabs-mcp)

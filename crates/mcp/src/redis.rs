@@ -29,7 +29,9 @@ use crate::limits::{
     refusal, Clock, LimitFuture, Limits, RateClass, RateLimit, RateLimited, RateLimiter, Window,
     RATE_LIMIT_LOG_TARGET,
 };
-use crate::pat::{cache_ttl_secs, CachedPat, PatCache, PatCacheError, PatCacheFuture};
+use crate::pat::{
+    cache_ttl_secs, CachedIntrospection, CachedPat, PatCache, PatCacheError, PatCacheFuture,
+};
 
 /// The key prefix Python's `enforce_rate_limit` uses (`key_prefix="mcp:rl"`).
 /// Give each service its own when several share one Redis.
@@ -221,6 +223,11 @@ impl fmt::Debug for RedisRateLimiter {
 /// there — a bare UUID included — is malformed: a cache error, and the
 /// credential falls through to slauth.
 ///
+/// An introspected answer is stored as `i1:{uuid}:{expires_at}`, then
+/// `:{scope}` when it carried one, under
+/// [`introspected_pat_cache_key`](crate::introspected_pat_cache_key)'s
+/// digest: neither form reads back as the other.
+///
 /// The prefix is **required**, and should name the service (imgmcp uses
 /// `imgmcp:pat:validate`): two verifiers on one Redis with one prefix would
 /// share each other's positive results, whatever audience or ceiling each
@@ -279,6 +286,36 @@ impl PatCache for RedisPatCache {
                 .map_err(cache_error)
         })
     }
+
+    fn get_introspection<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> PatCacheFuture<'a, Option<CachedIntrospection>> {
+        Box::pin(async move {
+            let Some(value) = self.handle.get(&self.key(key)).await.map_err(cache_error)? else {
+                return Ok(None);
+            };
+            decode_introspection(&value).map(Some)
+        })
+    }
+
+    fn set_introspection<'a>(
+        &'a self,
+        key: &'a str,
+        entry: CachedIntrospection,
+        ttl: Duration,
+    ) -> PatCacheFuture<'a, ()> {
+        Box::pin(async move {
+            self.handle
+                .set_ex(
+                    &self.key(key),
+                    &encode_introspection(&entry),
+                    cache_ttl_secs(ttl),
+                )
+                .await
+                .map_err(cache_error)
+        })
+    }
 }
 
 /// The stored form of an entry: `{uuid}:{expires_at}`.
@@ -300,6 +337,48 @@ fn decode(value: &str) -> Result<CachedPat, PatCacheError> {
     let identity = Uuid::try_parse(identity).map_err(|_| malformed())?;
     let expires_at = expires_at.parse().map_err(|_| malformed())?;
     Ok(CachedPat::new(identity, expires_at))
+}
+
+/// The stored form of an introspected entry: `i1:{uuid}:{expires_at}`, then
+/// `:{scope}` (space-separated, possibly empty) only when the answer carried
+/// a scope. Neither [`decode`] nor [`decode_introspection`] reads the other's.
+fn encode_introspection(entry: &CachedIntrospection) -> String {
+    let mut value = format!(
+        "i1:{}",
+        encode(CachedPat::new(entry.identity, entry.expires_at))
+    );
+    if let Some(scope) = &entry.scope {
+        value.push(':');
+        for (i, scope) in scope.iter().enumerate() {
+            if i > 0 {
+                value.push(' ');
+            }
+            value.push_str(scope);
+        }
+    }
+    value
+}
+
+/// [`encode_introspection`]'s inverse; anything else is malformed. The scope
+/// comes last, as scopes hold colons themselves (`notes:read`).
+fn decode_introspection(value: &str) -> Result<CachedIntrospection, PatCacheError> {
+    let malformed = || PatCacheError::new("the cached value is malformed");
+    let mut fields = value
+        .strip_prefix("i1:")
+        .ok_or_else(malformed)?
+        .splitn(3, ':');
+    let (Some(identity), Some(expires_at)) = (fields.next(), fields.next()) else {
+        return Err(malformed());
+    };
+    let pat = decode(&format!("{identity}:{expires_at}"))?;
+    let scope = fields
+        .next()
+        .map(|scope| scope.split_ascii_whitespace().map(str::to_owned).collect());
+    Ok(CachedIntrospection::new(
+        pat.identity,
+        pat.expires_at,
+        scope,
+    ))
 }
 
 /// `RedisError`'s rendering never includes the URL (or its password).
@@ -345,6 +424,43 @@ mod tests {
         ] {
             assert_eq!(
                 decode(malformed),
+                Err(PatCacheError::new("the cached value is malformed")),
+                "{malformed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_introspected_entry_keeps_its_scope_and_the_two_forms_never_mix() {
+        let identity = Uuid::parse_str("6f1c1b7e-2d4f-4c55-9a51-0d7e2b1f3a10").unwrap();
+        let scopes = |scopes: &[&str]| Some(scopes.iter().map(|s| (*s).to_owned()).collect());
+        for (scope, stored) in [
+            (None, "i1:6f1c1b7e-2d4f-4c55-9a51-0d7e2b1f3a10:1760000120"),
+            (
+                scopes(&[]),
+                "i1:6f1c1b7e-2d4f-4c55-9a51-0d7e2b1f3a10:1760000120:",
+            ),
+            (
+                scopes(&["notes:read", "notes:write"]),
+                "i1:6f1c1b7e-2d4f-4c55-9a51-0d7e2b1f3a10:1760000120:notes:read notes:write",
+            ),
+        ] {
+            let entry = CachedIntrospection::new(identity, 1_760_000_120, scope);
+            assert_eq!(encode_introspection(&entry), stored);
+            assert_eq!(decode_introspection(stored), Ok(entry));
+            assert!(decode(stored).is_err(), "not an old entry: {stored}");
+        }
+        for malformed in [
+            // The validate endpoint's entry.
+            "6f1c1b7e-2d4f-4c55-9a51-0d7e2b1f3a10:1760000120",
+            "i1:6f1c1b7e-2d4f-4c55-9a51-0d7e2b1f3a10",
+            "i1:6f1c1b7e-2d4f-4c55-9a51-0d7e2b1f3a10:",
+            "i1:6f1c1b7e-2d4f-4c55-9a51-0d7e2b1f3a10:x:notes:read",
+            "i2:6f1c1b7e-2d4f-4c55-9a51-0d7e2b1f3a10:1760000120",
+            "",
+        ] {
+            assert_eq!(
+                decode_introspection(malformed),
                 Err(PatCacheError::new("the cached value is malformed")),
                 "{malformed:?}"
             );

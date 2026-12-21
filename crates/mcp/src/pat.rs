@@ -25,16 +25,43 @@
 //! # }
 //! ```
 //!
+//! That validator accepts any valid PAT, whoever holds it. One built with
+//! `PatValidator::introspecting` (stridelabs-auth's `introspection` feature)
+//! asks slauth as this app, so a PAT whose holder may not use the app is
+//! refused. The credential takes either; [what
+//! changes](#an-introspecting-validator) is below.
+//!
 //! # Outcomes
 //!
-//! | slauth's answer ([`PatValidator::validate`]) | Result |
+//! | slauth's answer ([`PatValidator::resolve`]) | Result |
 //! |---|---|
-//! | the identity | a [`Principal`]: subject = the identity UUID (hyphenated, lowercase), scopes = the ceiling, [`AuthMethod::Token`], no email, name or client id |
+//! | the identity | a [`Principal`]: subject = the identity UUID (hyphenated, lowercase), scopes = the ceiling (narrowed by the answer's scope, if it has one), [`AuthMethod::Token`], no email, name or client id |
 //! | `Rejected(reason)` (malformed, unknown, revoked, expired) | [`VerifyError::Invalid`]`(reason)` → `401 invalid_token` |
 //! | `Unavailable(reason)` (slauth down, slow, or answering nonsense) | [`VerifyError::Unavailable`]`(reason)` → `503`; the client keeps its token |
 //!
 //! The reasons are [`PatValidationError`]'s fixed messages (or one of
 //! slauth's four reason codes), never the token or the URL.
+//!
+//! # An introspecting validator
+//!
+//! [`PatValidator::expected_audience`] is `Some` for one, and then:
+//!
+//! - **The answer's scope narrows the ceiling.** A PAT gets the ceiling
+//!   scopes that the answer's `scope` also names; an empty `scope` grants
+//!   nothing, and an answer without one leaves the ceiling as it is. It never
+//!   adds a scope.
+//! - **A cached answer lives at most
+//!   [`INTROSPECTION_CACHE_MAX_TTL`](stridelabs_auth::INTROSPECTION_CACHE_MAX_TTL)
+//!   (300 s)**, whatever [`SlauthPatCredential::with_cache_ttl`] says, and
+//!   never past the PAT's own expiry.
+//! - **Its cache entries are its own**: a [`CachedIntrospection`], which keeps
+//!   the scope, under [`introspected_pat_cache_key`], a digest of the token
+//!   *and* the audience. So neither an entry the validate endpoint's path
+//!   cached nor one for another audience can answer here.
+//!
+//! **Change the cache's prefix when an app switches to introspection**, all
+//! the same: the entries of the two rules then never share a namespace, and
+//! the old ones can be seen to drain.
 //!
 //! # The cache: fail-through, successes only
 //!
@@ -85,6 +112,7 @@
 //! validated success is ever stored, so no such key can exist.
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::fmt;
 use std::future::Future;
 use std::panic::{RefUnwindSafe, UnwindSafe};
@@ -93,7 +121,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
-use stridelabs_auth::{is_slauth_pat, PatValidationError, PatValidator};
+use stridelabs_auth::{is_slauth_pat, PatValidationError, PatValidator, ValidatedPat};
 use uuid::Uuid;
 
 use crate::auth::AUTH_LOG_TARGET;
@@ -164,6 +192,38 @@ impl CachedPat {
     }
 }
 
+/// What a [`PatCache`] holds for one token a validator **introspected**: a
+/// [`CachedPat`] with the scope slauth answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CachedIntrospection {
+    /// The slauth identity the token belongs to.
+    pub identity: Uuid,
+    /// Unix seconds: the earliest of the introspection's start plus the TTL,
+    /// plus 300 s, and the PAT's own expiry. Read at or after it, the entry
+    /// is a miss.
+    pub expires_at: u64,
+    /// The answer's scope: `None` when it carried none, which is not the same
+    /// as an empty one (that grants nothing). A cache must keep the two apart.
+    pub scope: Option<BTreeSet<String>>,
+}
+
+impl CachedIntrospection {
+    /// An entry for `identity`, trusted until `expires_at` (Unix seconds),
+    /// with the answer's `scope`.
+    pub fn new(
+        identity: Uuid,
+        expires_at: u64,
+        scope: Option<BTreeSet<String>>,
+    ) -> CachedIntrospection {
+        CachedIntrospection {
+            identity,
+            expires_at,
+            scope,
+        }
+    }
+}
+
 /// The future a [`PatCache`] operation returns.
 pub type PatCacheFuture<'a, T> =
     Pin<Box<dyn Future<Output = Result<T, PatCacheError>> + Send + 'a>>;
@@ -190,12 +250,59 @@ pub trait PatCache: Send + Sync + 'static {
     /// From [`SlauthPatCredential`], `ttl` is always whole seconds from 1 s
     /// to [`PAT_CACHE_MAX_TTL`] (see [`SlauthPatCredential::with_cache_ttl`]).
     fn set<'a>(&'a self, key: &'a str, entry: CachedPat, ttl: Duration) -> PatCacheFuture<'a, ()>;
+
+    /// [`PatCache::get`] for an introspected answer, `key` being
+    /// [`introspected_pat_cache_key`].
+    ///
+    /// The default is an `Err`: a cache written before introspection has
+    /// nowhere to keep the scope, so the credential skips it, with a warning,
+    /// and asks slauth each time. Implement both methods to cache here.
+    fn get_introspection<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> PatCacheFuture<'a, Option<CachedIntrospection>> {
+        let _ = key;
+        Box::pin(std::future::ready(Err(PatCacheError::new(
+            NO_INTROSPECTIONS,
+        ))))
+    }
+
+    /// [`PatCache::set`] for an introspected answer; the default is an `Err`,
+    /// as [`PatCache::get_introspection`]'s is.
+    fn set_introspection<'a>(
+        &'a self,
+        key: &'a str,
+        entry: CachedIntrospection,
+        ttl: Duration,
+    ) -> PatCacheFuture<'a, ()> {
+        let _ = (key, entry, ttl);
+        Box::pin(std::future::ready(Err(PatCacheError::new(
+            NO_INTROSPECTIONS,
+        ))))
+    }
 }
+
+const NO_INTROSPECTIONS: &str = "this cache does not store introspected answers";
 
 /// The cache key for `token`: the first 32 lowercase hex characters (128
 /// bits) of its SHA-256 — Python's `hashlib.sha256(token).hexdigest()[:32]`.
 pub fn pat_cache_key(token: &str) -> String {
-    let digest = Sha256::digest(token.as_bytes());
+    cache_key(Sha256::digest(token.as_bytes()).as_slice())
+}
+
+/// The cache key for `token` introspected for `audience`: the first 32
+/// lowercase hex characters of `SHA-256(token || 0x00 || audience)`. A token
+/// shaped like a PAT that slauth found active holds no NUL, so no other pair
+/// makes the same input, and none is a [`pat_cache_key`]'s.
+pub fn introspected_pat_cache_key(token: &str, audience: &str) -> String {
+    let mut digest = Sha256::new();
+    digest.update(token.as_bytes());
+    digest.update([0]);
+    digest.update(audience.as_bytes());
+    cache_key(digest.finalize().as_slice())
+}
+
+fn cache_key(digest: &[u8]) -> String {
     let mut key = String::with_capacity(32);
     for byte in &digest[..16] {
         key.push(char::from(HEX[usize::from(byte >> 4)]));
@@ -247,6 +354,9 @@ impl SlauthPatCredential {
     /// Replace the cached entries' TTL ([`PAT_CACHE_TTL`] by default): the
     /// longest a revoked PAT keeps working.
     ///
+    /// With an [introspecting validator](self#an-introspecting-validator) an
+    /// entry lives at most 300 s, whatever is set here.
+    ///
     /// Whole seconds, **rounded down**, so the TTL given is a true upper
     /// bound on how stale a cached success can be: `2.9 s` stores for 2 s.
     /// At least 1 s (a cache cannot store for less: `0` and `0.5 s` store
@@ -268,6 +378,71 @@ impl SlauthPatCredential {
     ) -> SlauthPatCredential {
         self.clock = Clock::from_fn(now);
         self
+    }
+
+    /// What slauth says about `token`: from the cache, or from slauth.
+    async fn resolve(&self, token: &str) -> Result<Resolved, PatValidationError> {
+        match self.validator.expected_audience() {
+            None => self.identity(token).await.map(|identity| Resolved {
+                identity,
+                scope: None,
+            }),
+            Some(audience) => self.introspection(token, audience).await,
+        }
+    }
+
+    /// [`SlauthPatCredential::identity`] for an introspecting validator: the
+    /// same rules, with entries and keys of their own.
+    async fn introspection(
+        &self,
+        token: &str,
+        audience: &str,
+    ) -> Result<Resolved, PatValidationError> {
+        let cache = match self.cache.as_deref() {
+            Some(cache) if is_slauth_pat(token) => cache,
+            _ => return self.validator.resolve(token).await.map(Resolved::from),
+        };
+        let key = introspected_pat_cache_key(token, audience);
+        match bounded(cache.get_introspection(&key)).await {
+            Ok(Some(entry)) if entry.expires_at > self.clock.now() => {
+                return Ok(Resolved {
+                    identity: entry.identity,
+                    scope: entry.scope,
+                })
+            }
+            Ok(Some(_)) | Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(
+                    target: AUTH_LOG_TARGET,
+                    %error,
+                    "PAT cache read failed; introspecting directly at slauth"
+                );
+                return self.validator.resolve(token).await.map(Resolved::from);
+            }
+        }
+        let asked_at = self.clock.now();
+        let pat = self.validator.resolve(token).await?;
+        let expires_at = pat.cache_deadline(asked_at, self.cache_ttl);
+        // Not worth storing once it has passed: the PAT expires now, or
+        // slauth took longer than the TTL to answer.
+        let left = expires_at.saturating_sub(self.clock.now());
+        if left > 0 {
+            let entry = CachedIntrospection::new(pat.identity, expires_at, pat.scope.clone());
+            let ttl = Duration::from_secs(left);
+            if let Err(error) = bounded(cache.set_introspection(&key, entry, ttl)).await {
+                tracing::warn!(target: AUTH_LOG_TARGET, %error, "PAT cache write failed; continuing");
+            }
+        }
+        Ok(pat.into())
+    }
+
+    /// The ceiling, narrowed by the answer's scope where it carried one.
+    fn granted(&self, scope: Option<&BTreeSet<String>>) -> Vec<String> {
+        self.ceiling
+            .iter()
+            .filter(|ceiling| scope.is_none_or(|scope| scope.contains(*ceiling)))
+            .cloned()
+            .collect()
     }
 
     /// The identity `token` belongs to: from the cache, or from slauth.
@@ -306,6 +481,21 @@ impl SlauthPatCredential {
     }
 }
 
+/// A valid PAT, cached or fresh.
+struct Resolved {
+    identity: Uuid,
+    scope: Option<BTreeSet<String>>,
+}
+
+impl From<ValidatedPat> for Resolved {
+    fn from(pat: ValidatedPat) -> Resolved {
+        Resolved {
+            identity: pat.identity,
+            scope: pat.scope,
+        }
+    }
+}
+
 /// `op`, bounded by [`PAT_CACHE_TIMEOUT`]; running out is a cache failure.
 async fn bounded<T>(op: PatCacheFuture<'_, T>) -> Result<T, PatCacheError> {
     tokio::time::timeout(PAT_CACHE_TIMEOUT, op)
@@ -316,10 +506,10 @@ async fn bounded<T>(op: PatCacheFuture<'_, T>) -> Result<T, PatCacheError> {
 impl CredentialVerifier for SlauthPatCredential {
     fn verify<'a>(&'a self, token: &'a str) -> VerifyFuture<'a> {
         Box::pin(async move {
-            match self.identity(token).await {
-                Ok(identity) => Ok(Principal::new(
-                    identity.to_string(),
-                    self.ceiling.iter().cloned(),
+            match self.resolve(token).await {
+                Ok(pat) => Ok(Principal::new(
+                    pat.identity.to_string(),
+                    self.granted(pat.scope.as_ref()),
                     AuthMethod::Token,
                 )),
                 Err(PatValidationError::Rejected { reason }) => Err(VerifyError::invalid(reason)),

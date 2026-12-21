@@ -178,6 +178,14 @@
 //! # }
 //! ```
 //!
+//! **The validate endpoint resolves any valid PAT, whether or not its holder
+//! may use this app.** With the `introspection` feature,
+//! `PatValidator::introspecting` asks slauth as this app instead
+//! (`/oauth2/introspect`, authenticated by an `AssertionSigner`), and a PAT
+//! whose holder may not use the app is `Rejected`. The `introspection` module
+//! has its outcomes, and [`PatValidator::resolve`] returns the expiry and
+//! scope with the identity.
+//!
 //! # Errors never echo the token
 //!
 //! [`AuthError`]'s messages are fixed strings or a classification of *why* a
@@ -201,6 +209,8 @@
 //! |---|---|---|
 //! | `axum` | off | `bearer_token`, via the `http` types crate |
 //! | `http` | off | `From<AuthError> for stridelabs_http::AppError` |
+//! | `client-assertion` | off | `client_assertion` — `AssertionSigner`, signing `private_key_jwt` client assertions with aws-lc-rs |
+//! | `introspection` | off | `introspection` — `Introspector` and `PatValidator::introspecting`; implies `client-assertion` |
 //! | `test-support` | off | `test_support` — offline JWT minting against two committed throwaway keypairs |
 //!
 //! The `http` feature is named for the **stridelabs-http** crate it bridges
@@ -219,6 +229,10 @@ pub mod verify;
 
 #[cfg(feature = "axum")]
 pub mod bearer;
+#[cfg(feature = "client-assertion")]
+pub mod client_assertion;
+#[cfg(feature = "introspection")]
+pub mod introspection;
 
 // The test-support module is compiled for this crate's own tests whether or
 // not the feature is on, so the test suite is identical in the default and
@@ -243,7 +257,8 @@ pub use pat::{GeneratedToken, PatFormat, PatFormatError, MAX_PREFIX_LEN};
 pub use scope::{ScopeClaim, ScopeSource};
 pub use screen::ScreenPolicy;
 pub use slauth_pat::{
-    is_slauth_pat, PatValidationError, PatValidator, PAT_VALIDATION_TIMEOUT, SLAUTH_PAT_PREFIX,
+    is_slauth_pat, PatValidationError, PatValidator, ValidatedPat, INTROSPECTION_CACHE_MAX_TTL,
+    PAT_VALIDATION_TIMEOUT, SLAUTH_PAT_PREFIX,
 };
 pub use verify::{
     issuer_is_a_string, time_claims_are_whole_seconds, Audience, ClaimChecks, Claims,
@@ -252,3 +267,10 @@ pub use verify::{
 
 #[cfg(feature = "axum")]
 pub use bearer::bearer_token;
+#[cfg(feature = "client-assertion")]
+pub use client_assertion::{
+    AssertionAlgorithm, AssertionSignError, AssertionSigner, AssertionSignerError, ClientAssertion,
+    ASSERTION_LIFETIME, CLIENT_ASSERTION_TYPE,
+};
+#[cfg(feature = "introspection")]
+pub use introspection::{Introspector, INTROSPECTION_TIMEOUT};

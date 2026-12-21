@@ -176,6 +176,10 @@ jobs:
         run: |
           set -euo pipefail
           for entry in \
+            stridelabs-auth: \
+            stridelabs-auth:client-assertion \
+            stridelabs-auth:introspection \
+            stridelabs-auth:introspection,test-support \
             stridelabs-config: \
             stridelabs-config:file \
             stridelabs-postgres: \
@@ -312,7 +316,7 @@ jobs:
             echo "::error::the stridelabs-auth[all features] package listing is empty; the guard proved nothing"
             exit 1
           fi
-          for control in jsonwebtoken stridelabs-http; do
+          for control in jsonwebtoken stridelabs-http aws-lc-rs; do
             if ! grep -qx "$control" "$pkgs"; then
               echo "::error::positive control failed: $control is not in stridelabs-auth[all features]'s graph, so this listing is not the one the guard means to inspect"
               exit 1
