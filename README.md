@@ -196,6 +196,8 @@ on what.
 | `stridelabs-http` | `redact-url` | off | `redact_url`, a URL for a log line without its userinfo, query or fragment, via `url` (no HTTP client, no TLS) |
 | `stridelabs-auth` | `axum` | off | `bearer_token(&Parts)`, via the `http` types crate |
 | `stridelabs-auth` | `http` | off | `From<AuthError> for stridelabs_http::AppError` |
+| `stridelabs-auth` | `client-assertion` | off | `AssertionSigner`, signed `private_key_jwt` client assertions, via `aws-lc-rs` (no TLS, no new crate) |
+| `stridelabs-auth` | `introspection` | off | `Introspector` and `PatValidator::introspecting`, slauth PATs by RFC 7662 introspection as this app; implies `client-assertion` (still no TLS) |
 | `stridelabs-auth` | `test-support` | off | offline JWT minting against two committed throwaway keypairs |
 | `stridelabs-testing` | `postgres` | off | `require_postgres` and `require_postgres_at`, via `sqlx`'s Postgres driver |
 | `stridelabs-testing` | `redis` | off | `require_redis`, `require_local_redis_url` and `RedisDbPolicy`, via redis-rs (no TLS) |

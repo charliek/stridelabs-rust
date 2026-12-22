@@ -25,6 +25,8 @@ none** (see "The tokio runtime" below).
 |---|---|---|
 | `axum` | off | `bearer_token(&Parts)`, via the `http` types crate |
 | `http` | off | `From<AuthError> for stridelabs_http::AppError` |
+| `client-assertion` | off | `AssertionSigner`: this app's identity at slauth, as signed `private_key_jwt` client assertions, via `aws-lc-rs` (already in the graph through jsonwebtoken) |
+| `introspection` | off | `Introspector` and `PatValidator::introspecting`: slauth PATs by RFC 7662 introspection, as this app. Implies `client-assertion`; adds `serde_urlencoded` |
 | `test-support` | off | `test_support` — offline JWT minting against two committed throwaway keypairs |
 
 Two of those names are unavoidably confusing, so: **`http` means the
@@ -729,6 +731,17 @@ is the same `AuthError::MissingToken`.
 
 ## slauth PATs: `PatValidator`
 
+A validator asks slauth one of two questions, by how it is built:
+
+- `PatValidator::new` / `from_config`: *whose PAT is this?*, at
+  `/api/v1/pat/validate`. **Any valid PAT passes, whether or not its holder
+  may use this app.** slauth has deprecated that route.
+- `PatValidator::introspecting` (feature `introspection`): *may this PAT's
+  holder use me?*, at `/oauth2/introspect`, with the app proving which app it
+  is. See [PATs by introspection](#pats-by-introspection-feature-introspection).
+
+The rest of this section is the first.
+
 ```rust
 use stridelabs_auth::{PatValidationError, PatValidator, SLAUTH_PAT_PREFIX};
 
@@ -816,6 +829,74 @@ nor in the `warn` line each `Unavailable` outcome logs (a `reqwest::Error`
 is rendered `without_url()`), nor in `PatValidator`'s `Debug`, which prints
 the URL as `scheme://host[:port]/path`. The request's `Authorization` value
 is marked sensitive.
+
+### PATs by introspection (feature `introspection`)
+
+New in v0.14.0. It needs a slauth that serves `/oauth2/introspect`
+(v2026.12.21 or later) and holds this app's public key.
+
+```rust
+use stridelabs_auth::{AppName, AssertionSigner, Introspector, PatValidator};
+
+// Once, at startup. The private key is the PKCS#8 PEM that
+// `slauth admin client-key new` wrote, from the app's secret store.
+let signer = AssertionSigner::from_pkcs8_pem(
+    "slaudio-server",                   // the resource server's id at slauth
+    "https://auth.stridelabs.ai",       // exactly discovery's `issuer`
+    &config.slauth_client_key,
+)?;
+tracing::info!(kid = signer.thumbprint(), "slauth client key");
+
+// The client MUST follow no redirects, and set no default `Authorization`.
+let no_redirects = reqwest::Client::builder()
+    .redirect(reqwest::redirect::Policy::none())
+    .build()?;
+let introspector = Introspector::new(&config.slauth_introspection_url, no_redirects, signer)
+    .with_app_name(&AppName::new("slaudio")?);
+
+// One validator per surface, each with the audience that surface goes by.
+let rest = PatValidator::introspecting(introspector.clone(), "slaudio");
+let mcp = PatValidator::introspecting(introspector, "https://slaudio.example.com/mcp");
+```
+
+`validate` returns the identity, as ever. `resolve` returns a `ValidatedPat`:
+the identity, `expires_at` (Unix seconds, if the PAT expires) and `scope`.
+
+| slauth answers | Result | The app answers |
+|---|---|---|
+| 200, `active` is `true`, a UUID `sub`, the signer's issuer as `iss`, the expected audience in `aud` | `Ok` | 200 |
+| 200, `active` is `false` | `Rejected("Invalid or expired PAT")`, whatever the cause | 401 |
+| 200 with anything else: `active` not a boolean, a wrong `iss` or `aud`, a malformed `sub`, `exp` or `scope` | `Unavailable`, and an `error` line naming the member | its outage status |
+| any other status, a redirect, a timeout (5 s for the whole call), a body over 16 KiB or not a JSON object | `Unavailable` | its outage status |
+
+- **There is no fallback to `/api/v1/pat/validate`, and don't add one.** That
+  route passes any valid PAT, so a fallback undoes the check whenever
+  introspection fails.
+- **A 400 or 401 from slauth is your app failing to authenticate**, not a
+  verdict on the token. The `error` line carries the key's thumbprint; compare
+  it with the registry's `kid`, then check the issuer's spelling and the
+  host's clock.
+- Every request signs a new assertion, good once and for 60 s, always with the
+  key's `kid`. An answer is one request: nothing here retries.
+- **The token and the assertion are sent once**: the request's body can't be
+  replayed, so neither the client's retry policy nor a 307 sends it again.
+  Build the client to follow no redirects all the same, as above.
+- `with_timeout` only shortens the 5 s.
+- **Your own cache** (apps on `stridelabs-mcp` get this from
+  `SlauthPatCredential`): read the clock before calling `resolve`, and store the
+  answer until `pat.cache_deadline(asked_at, ttl)`: the TTL cut to 300 s
+  (`INTROSPECTION_CACHE_MAX_TTL`), and never past the PAT's expiry. Store no
+  answer whose deadline has passed, and no error. Keep `scope` with it, keep
+  one audience's answers from another's, and **change the cache's key prefix
+  when you switch**, so an answer the old route cached is not honoured.
+- **`scope` narrows the app's own ceiling and never widens it**: `None` leaves
+  it alone, an empty set grants nothing. slauth's PATs carry none today.
+
+`AssertionSigner` alone (feature `client-assertion`) signs for any slauth
+endpoint that takes a client assertion: `signer.sign()?.form_params()` are the
+two form fields. It takes an unencrypted PKCS#8 key, Ed25519 or P-256, and
+signs with aws-lc-rs. No error or `Debug` here holds the key, an assertion or
+the token.
 
 ## Personal access tokens
 
@@ -915,6 +996,12 @@ test. The tests obtain no token: the issuer's side hands one over. The issuer
 must be reachable over **plain HTTP**: this workspace's reqwest has no TLS, so an
 HTTPS issuer is not supported. slauth's reference server provides such an
 issuer.
+
+With `--features introspection,test-support`, seven more tests introspect the
+issuer's tokens as one of its resource servers, with an Ed25519 and a P-256
+key; the file's header lists their variables. slauth's
+`libs/server/scripts/run-client-tests.sh --features introspection` runs all of
+it against its reference server.
 
 ## Not included
 

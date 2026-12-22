@@ -104,7 +104,9 @@ stridelabs-http = { workspace = true, optional = true, features = ["ssrf"] }
 base64 = { workspace = true, optional = true }
 
 [dev-dependencies]
-stridelabs-auth = { workspace = true, features = ["axum", "test-support"] }
+# `introspection` for `SlauthPatCredential` over an introspecting validator: an
+# app turns it on for itself, on its own stridelabs-auth; nothing here needs it.
+stridelabs-auth = { workspace = true, features = ["axum", "introspection", "test-support"] }
 rmcp = { workspace = true, features = ["macros"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 reqwest = { workspace = true, features = ["json"] }

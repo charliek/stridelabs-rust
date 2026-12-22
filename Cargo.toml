@@ -9,7 +9,7 @@ resolver = "2"
 # Lockstep versioning: every crate in this workspace ships at the same
 # version, bumped together at release time regardless of which crate(s)
 # changed. Consumers pin a single git rev/tag for the whole set.
-version = "0.13.0"
+version = "0.14.0"
 edition = "2021"
 rust-version = "1.97"
 license = "MIT"
@@ -152,6 +152,15 @@ redis = { version = "1", default-features = false, features = ["tokio-comp"] }
 # upstream). Consumers must never enable `rust_crypto`. stridelabs-auth's
 # `signing_and_verifying_work_on_the_one_crypto_backend` panics if this breaks.
 jsonwebtoken = { version = "11", default-features = false, features = ["aws_lc_rs"] }
+# stridelabs-auth's `client-assertion` signs with it directly: the same crate,
+# and so the same one crypto backend, that `aws_lc_rs` above brings
+# (jsonwebtoken signs only from its own key types, which expose no public half
+# for the `kid`). The two features are among the defaults jsonwebtoken already
+# turns on, so naming them adds nothing.
+aws-lc-rs = { version = "1", default-features = false, features = [
+    "aws-lc-sys",
+    "alloc",
+] }
 sha2 = "0.11"
 # stridelabs-gcp decodes a base64 service-account key (the GOOGLE_CREDENTIALS
 # convention) and Vertex `inlineData` image bytes; stridelabs-auth a token's
@@ -177,6 +186,9 @@ futures = "0.3"
 # every graph (reqwest, hyper).
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 url = "2"
+# stridelabs-auth's introspection request, a form body. Already in the lock,
+# through axum.
+serde_urlencoded = "0.7"
 # stridelabs-http's `ssrf-decompress`: gzip and deflate decoding of a fetched
 # body. Pure Rust, no C toolchain: `rust_backend` is miniz_oxide (which, like
 # adler2, forbids `unsafe`), with crc32fast and simd-adler32 (SIMD `unsafe`).

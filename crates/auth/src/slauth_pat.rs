@@ -14,6 +14,13 @@
 //! are app-specific, and so is what a PAT may do: slauth's answer carries an
 //! identity and no scopes.
 //!
+//! **That endpoint says whose PAT it is, not whether its holder may use this
+//! app.** A validator built with `PatValidator::introspecting` (feature
+//! `introspection`) asks slauth's `/oauth2/introspect` instead, as this app,
+//! and refuses a PAT whose holder may not use it. The rest of these module
+//! docs describe the validate endpoint; the `introspection` module has the
+//! other's outcomes.
+//!
 //! Not to be confused with [`crate::pat`], which deals in tokens a service
 //! issues for itself and looks up in its own database.
 //!
@@ -90,6 +97,7 @@
 //! the URL as `scheme://host[:port]/path`, like [`crate::SlauthConfig`]'s,
 //! and the request's `Authorization` value is marked sensitive.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -100,7 +108,11 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::app_name::AppName;
+#[cfg(feature = "introspection")]
+use crate::config::redact_issuer;
 use crate::config::{redact_url, SlauthConfig};
+#[cfg(feature = "introspection")]
+use crate::introspection::Introspector;
 
 /// The prefix of every slauth-issued PAT.
 pub const SLAUTH_PAT_PREFIX: &str = "slp_live_";
@@ -118,16 +130,21 @@ pub const PAT_VALIDATION_TIMEOUT: Duration = Duration::from_secs(5);
 /// unbounded would hand whatever does answer the process's memory.
 pub const MAX_ANSWER_BYTES: usize = 16 * 1024;
 
+/// The longest an introspected answer may be cached, whatever TTL an app
+/// configures: how long a revoked PAT, a person who lost the app, or a
+/// disabled account can keep working in it.
+pub const INTROSPECTION_CACHE_MAX_TTL: Duration = Duration::from_secs(300);
+
 /// Every `reason` slauth gives with `valid: false` (`classify` in slauth's
 /// `backend-rs/src/http/pat.rs`). Only these pass through to an error.
 const SLAUTH_REASONS: [&str; 4] = ["invalid_format", "not_found", "revoked", "expired"];
 
 const INVALID_FORMAT: &str = "Invalid PAT format";
-const INVALID_OR_EXPIRED: &str = "Invalid or expired PAT";
+pub(crate) const INVALID_OR_EXPIRED: &str = "Invalid or expired PAT";
 const DEFAULT_REASON: &str = "Invalid token";
-const SERVICE_ERROR: &str = "Authentication service error";
-const SERVICE_TIMEOUT: &str = "Authentication service timeout";
-const SERVICE_UNAVAILABLE: &str = "Authentication service unavailable";
+pub(crate) const SERVICE_ERROR: &str = "Authentication service error";
+pub(crate) const SERVICE_TIMEOUT: &str = "Authentication service timeout";
+pub(crate) const SERVICE_UNAVAILABLE: &str = "Authentication service unavailable";
 
 /// Whether `token` has the shape of a slauth PAT: [`SLAUTH_PAT_PREFIX`] and
 /// then exactly 43 characters.
@@ -166,21 +183,78 @@ pub enum PatValidationError {
 }
 
 impl PatValidationError {
-    fn rejected(reason: &str) -> PatValidationError {
+    pub(crate) fn rejected(reason: &str) -> PatValidationError {
         PatValidationError::Rejected {
             reason: reason.to_owned(),
         }
     }
 
-    fn unavailable(reason: &str) -> PatValidationError {
+    pub(crate) fn unavailable(reason: &str) -> PatValidationError {
         PatValidationError::Unavailable {
             reason: reason.to_owned(),
         }
     }
 }
 
-/// Validates slauth PATs against slauth's validate endpoint. Stateless:
-/// every call is one request.
+/// What slauth said about a valid PAT: [`PatValidator::resolve`]'s answer.
+///
+/// The validate endpoint names only an identity, so there `expires_at` and
+/// `scope` are always `None`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ValidatedPat {
+    /// The slauth identity the PAT belongs to.
+    pub identity: Uuid,
+    /// When the PAT expires, in Unix seconds; `None` when slauth named no
+    /// expiry.
+    pub expires_at: Option<u64>,
+    /// The scopes slauth granted, which **narrow** the app's own ceiling and
+    /// never widen it: `None` leaves the ceiling as it is, and an empty set
+    /// grants nothing. slauth's PATs carry none today.
+    pub scope: Option<BTreeSet<String>>,
+}
+
+impl ValidatedPat {
+    /// Until when (Unix seconds) an app may serve this **introspected**
+    /// answer from its own cache: `asked_at` plus `ttl`, `ttl` cut to
+    /// [`INTROSPECTION_CACHE_MAX_TTL`], and never past
+    /// [`expires_at`](ValidatedPat::expires_at).
+    ///
+    /// `asked_at` is the time read *before* slauth was asked. Store the
+    /// deadline with the answer and treat a read at or after it as a miss;
+    /// one that is not in the future is an answer not to cache. A
+    /// [`PatValidationError`] is never cached. `stridelabs-mcp`'s
+    /// `SlauthPatCredential` does all of this itself.
+    pub fn cache_deadline(&self, asked_at: u64, ttl: Duration) -> u64 {
+        let ttl = ttl.min(INTROSPECTION_CACHE_MAX_TTL).as_secs();
+        let deadline = asked_at.saturating_add(ttl);
+        self.expires_at
+            .map_or(deadline, |expires_at| deadline.min(expires_at))
+    }
+}
+
+/// How a [`PatValidator`] asks slauth.
+#[derive(Clone)]
+enum Method {
+    /// `POST /api/v1/pat/validate`: whose PAT is this?
+    Validate {
+        url: Arc<str>,
+        http: reqwest::Client,
+        timeout: Duration,
+        app_name: Option<AppName>,
+    },
+    /// `POST /oauth2/introspect`, as this app: may its holder use me?
+    #[cfg(feature = "introspection")]
+    Introspect {
+        introspector: Introspector,
+        audience: Arc<str>,
+    },
+}
+
+/// Validates slauth PATs by asking slauth: at its validate endpoint
+/// ([`PatValidator::new`]), or by introspection as this app
+/// (`PatValidator::introspecting`, feature `introspection`). Stateless:
+/// every call is one request. Neither falls back to the other.
 ///
 /// Cheap to clone (the URL is shared, and a `reqwest::Client` is an `Arc`
 /// already). Build it once with a client of the service's, so validations
@@ -195,22 +269,35 @@ impl PatValidationError {
 /// redirect that ends somewhere else (module docs).
 #[derive(Clone)]
 pub struct PatValidator {
-    validate_url: Arc<str>,
-    http: reqwest::Client,
-    timeout: Duration,
-    app_name: Option<AppName>,
+    method: Method,
 }
 
 impl fmt::Debug for PatValidator {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PatValidator")
-            .field("validate_url", &redact_url(&self.validate_url))
-            // Never the client itself: reqwest::Client's Debug prints its
-            // default headers, and an injected client may carry credentials.
-            .field("http", &format_args!("reqwest::Client {{ .. }}"))
-            .field("timeout", &self.timeout)
-            .field("app_name", &self.app_name)
-            .finish()
+        let mut debug = f.debug_struct("PatValidator");
+        match &self.method {
+            Method::Validate {
+                url,
+                http: _,
+                timeout,
+                app_name,
+            } => debug
+                .field("validate_url", &redact_url(url))
+                // Never the client itself: reqwest::Client's Debug prints its
+                // default headers, and an injected client may carry credentials.
+                .field("http", &format_args!("reqwest::Client {{ .. }}"))
+                .field("timeout", timeout)
+                .field("app_name", app_name),
+            #[cfg(feature = "introspection")]
+            Method::Introspect {
+                introspector,
+                audience,
+            } => debug
+                .field("introspector", introspector)
+                // An audience can be a URL, printed as an issuer is.
+                .field("audience", &redact_issuer(audience)),
+        };
+        debug.finish()
     }
 }
 
@@ -225,10 +312,29 @@ impl PatValidator {
     /// than as a wave of rejected tokens.
     pub fn new(validate_url: impl Into<String>, http: reqwest::Client) -> PatValidator {
         PatValidator {
-            validate_url: Arc::from(validate_url.into()),
-            http,
-            timeout: PAT_VALIDATION_TIMEOUT,
-            app_name: None,
+            method: Method::Validate {
+                url: Arc::from(validate_url.into()),
+                http,
+                timeout: PAT_VALIDATION_TIMEOUT,
+                app_name: None,
+            },
+        }
+    }
+
+    /// A validator that introspects each PAT as this app, and accepts only
+    /// an answer naming `audience`: the name the surface it guards goes by
+    /// at slauth (the app's API audience for REST, the resource URL for
+    /// MCP). One introspector serves several validators.
+    ///
+    /// The outcomes are the `introspection` module's. It never calls
+    /// `/api/v1/pat/validate`, whatever introspection answers.
+    #[cfg(feature = "introspection")]
+    pub fn introspecting(introspector: Introspector, audience: impl Into<String>) -> PatValidator {
+        PatValidator {
+            method: Method::Introspect {
+                introspector,
+                audience: Arc::from(audience.into()),
+            },
         }
     }
 
@@ -252,10 +358,17 @@ impl PatValidator {
     /// Replace the timeout ([`PAT_VALIDATION_TIMEOUT`] by default).
     ///
     /// For tests, so a slow slauth can be simulated without a 5 s wait; the
-    /// default is the contract.
+    /// default is the contract. An introspecting validator's can only be
+    /// shortened.
     #[must_use]
     pub fn with_timeout(mut self, timeout: Duration) -> PatValidator {
-        self.timeout = timeout;
+        match &mut self.method {
+            Method::Validate { timeout: held, .. } => *held = timeout,
+            #[cfg(feature = "introspection")]
+            Method::Introspect { introspector, .. } => {
+                *introspector = introspector.clone().with_timeout(timeout);
+            }
+        }
         self
     }
 
@@ -265,125 +378,179 @@ impl PatValidator {
     /// default, and without one the request is built as it always was.
     #[must_use]
     pub fn with_app_name(mut self, app: &AppName) -> PatValidator {
-        self.app_name = Some(app.clone());
+        match &mut self.method {
+            Method::Validate { app_name, .. } => *app_name = Some(app.clone()),
+            #[cfg(feature = "introspection")]
+            Method::Introspect { introspector, .. } => {
+                *introspector = introspector.clone().with_app_name(app);
+            }
+        }
         self
     }
 
     /// The app this validator names in its requests
     /// ([`PatValidator::with_app_name`]).
     pub fn app_name(&self) -> Option<&AppName> {
-        self.app_name.as_ref()
+        match &self.method {
+            Method::Validate { app_name, .. } => app_name.as_ref(),
+            #[cfg(feature = "introspection")]
+            Method::Introspect { introspector, .. } => introspector.app_name(),
+        }
     }
 
-    /// Resolve `pat` to the slauth identity it belongs to.
+    /// The audience an introspecting validator requires, or `None` for one
+    /// that asks the validate endpoint. `Some` means each answer is about
+    /// this app, and its caching is bounded
+    /// ([`ValidatedPat::cache_deadline`]).
+    pub fn expected_audience(&self) -> Option<&str> {
+        match &self.method {
+            Method::Validate { .. } => None,
+            #[cfg(feature = "introspection")]
+            Method::Introspect { audience, .. } => Some(audience),
+        }
+    }
+
+    /// Resolve `pat` to the slauth identity it belongs to:
+    /// [`PatValidator::resolve`]'s, without the rest.
     ///
     /// See the module docs for every outcome.
     pub async fn validate(&self, pat: &str) -> Result<Uuid, PatValidationError> {
+        self.resolve(pat).await.map(|pat| pat.identity)
+    }
+
+    /// Resolve `pat` to everything slauth says about it: the identity, and
+    /// from an introspecting validator its expiry and scope.
+    ///
+    /// The outcomes are [`PatValidator::validate`]'s.
+    pub async fn resolve(&self, pat: &str) -> Result<ValidatedPat, PatValidationError> {
         if !is_slauth_pat(pat) {
             return Err(PatValidationError::rejected(INVALID_FORMAT));
         }
-        // Built here rather than with `bearer_auth`, which defers a value
-        // that is not a legal header to `send()` as a builder error — read
-        // below as slauth being unavailable, when the fault is the token's.
-        // Sensitive, so hyper and reqwest never print it in a `Debug`.
-        let mut authorization = HeaderValue::try_from(format!("Bearer {pat}"))
-            .map_err(|_| PatValidationError::rejected(INVALID_FORMAT))?;
-        authorization.set_sensitive(true);
-
-        // reqwest::Client has no default timeout, and the injected one may
-        // not set one, so every request carries its own. Built first so the
-        // URL compared below is the one reqwest actually requested (it moves
-        // any userinfo out into a header).
-        //
-        // The length is stated by hand, as httpx states it: hyper writes no
-        // `Content-Length` for an empty body (an empty `.body(..)` makes no
-        // difference), and over HTTP/1.1 a front end that requires one —
-        // Google's, in front of slauth on Cloud Run — answers a `POST`
-        // without it with a 411, which made every PAT a 503. hyper keeps
-        // a length set here and adds none of its own, so exactly one is sent.
-        let mut request = self
-            .http
-            .post(&*self.validate_url)
-            .header(AUTHORIZATION, authorization)
-            .header(CONTENT_LENGTH, HeaderValue::from_static("0"))
-            .timeout(self.timeout);
-        if let Some(app) = &self.app_name {
-            request = request.header(USER_AGENT, app.user_agent().clone());
+        match &self.method {
+            Method::Validate {
+                url,
+                http,
+                timeout,
+                app_name,
+            } => ask_validate(url, http, *timeout, app_name.as_ref(), pat)
+                .await
+                .map(|identity| ValidatedPat {
+                    identity,
+                    expires_at: None,
+                    scope: None,
+                }),
+            #[cfg(feature = "introspection")]
+            Method::Introspect {
+                introspector,
+                audience,
+            } => introspector.introspect(pat, audience).await,
         }
-        let request = request.build().map_err(transport_failure)?;
-        let requested = request.url().clone();
-        let mut response = self
-            .http
-            .execute(request)
-            .await
-            .map_err(transport_failure)?;
+    }
+}
 
-        // Before anything the answer says, 401 included: a response from
-        // wherever a redirect led is not slauth's validate endpoint
-        // speaking, so neither its verdict nor its identity is trusted.
-        if response.url() != &requested {
-            tracing::warn!("slauth PAT validation was redirected; the answer is not trusted");
-            return Err(PatValidationError::unavailable(SERVICE_ERROR));
-        }
+/// One call of slauth's validate endpoint, for a `pat` already known to be
+/// shaped like one.
+async fn ask_validate(
+    validate_url: &str,
+    http: &reqwest::Client,
+    timeout: Duration,
+    app_name: Option<&AppName>,
+    pat: &str,
+) -> Result<Uuid, PatValidationError> {
+    // Built here rather than with `bearer_auth`, which defers a value
+    // that is not a legal header to `send()` as a builder error — read
+    // below as slauth being unavailable, when the fault is the token's.
+    // Sensitive, so hyper and reqwest never print it in a `Debug`.
+    let mut authorization = HeaderValue::try_from(format!("Bearer {pat}"))
+        .map_err(|_| PatValidationError::rejected(INVALID_FORMAT))?;
+    authorization.set_sensitive(true);
 
-        let status = response.status();
-        // Read in full before the status is looked at, as httpx's `post`
-        // does: a body that times out or breaks off is the same transport
-        // failure whatever status came before it. Chunk by chunk, so no
-        // more than `MAX_ANSWER_BYTES` (plus one chunk) is ever held.
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(transport_failure)? {
-            if body.len() + chunk.len() > MAX_ANSWER_BYTES {
-                tracing::warn!(
-                    limit = MAX_ANSWER_BYTES,
-                    "slauth PAT validation answer exceeded the size limit"
-                );
-                return Err(PatValidationError::unavailable(SERVICE_ERROR));
-            }
-            body.extend_from_slice(&chunk);
-        }
+    // reqwest::Client has no default timeout, and the injected one may
+    // not set one, so every request carries its own. Built first so the
+    // URL compared below is the one reqwest actually requested (it moves
+    // any userinfo out into a header).
+    //
+    // The length is stated by hand, as httpx states it: hyper writes no
+    // `Content-Length` for an empty body (an empty `.body(..)` makes no
+    // difference), and over HTTP/1.1 a front end that requires one —
+    // Google's, in front of slauth on Cloud Run — answers a `POST`
+    // without it with a 411, which made every PAT a 503. hyper keeps
+    // a length set here and adds none of its own, so exactly one is sent.
+    let mut request = http
+        .post(validate_url)
+        .header(AUTHORIZATION, authorization)
+        .header(CONTENT_LENGTH, HeaderValue::from_static("0"))
+        .timeout(timeout);
+    if let Some(app) = app_name {
+        request = request.header(USER_AGENT, app.user_agent().clone());
+    }
+    let request = request.build().map_err(transport_failure)?;
+    let requested = request.url().clone();
+    let mut response = http.execute(request).await.map_err(transport_failure)?;
 
-        if status == StatusCode::UNAUTHORIZED {
-            return Err(PatValidationError::rejected(INVALID_OR_EXPIRED));
-        }
-        if status != StatusCode::OK {
-            tracing::warn!(%status, "unexpected slauth PAT validation status");
-            return Err(PatValidationError::unavailable(SERVICE_ERROR));
-        }
+    // Before anything the answer says, 401 included: a response from
+    // wherever a redirect led is not slauth's validate endpoint
+    // speaking, so neither its verdict nor its identity is trusted.
+    if response.url() != &requested {
+        tracing::warn!("slauth PAT validation was redirected; the answer is not trusted");
+        return Err(PatValidationError::unavailable(SERVICE_ERROR));
+    }
 
-        let Ok(Value::Object(answer)) = serde_json::from_slice::<Value>(&body) else {
+    let status = response.status();
+    // Read in full before the status is looked at, as httpx's `post`
+    // does: a body that times out or breaks off is the same transport
+    // failure whatever status came before it. Chunk by chunk, so no
+    // more than `MAX_ANSWER_BYTES` (plus one chunk) is ever held.
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(transport_failure)? {
+        if body.len() + chunk.len() > MAX_ANSWER_BYTES {
             tracing::warn!(
-                "slauth PAT validation answered with something other than a JSON object"
+                limit = MAX_ANSWER_BYTES,
+                "slauth PAT validation answer exceeded the size limit"
             );
             return Err(PatValidationError::unavailable(SERVICE_ERROR));
-        };
-
-        // Python's `data.get("valid") is not True`: only the JSON literal
-        // `true` validates — not `"true"`, not `1`, and not an absent
-        // `valid` next to an `identity_id`.
-        if answer.get("valid") != Some(&Value::Bool(true)) {
-            // Only slauth's own vocabulary passes through: anything else is
-            // text from an endpoint answering unlike slauth, and it could be
-            // an echo of the request.
-            let reason = answer
-                .get("reason")
-                .and_then(Value::as_str)
-                .filter(|reason| SLAUTH_REASONS.contains(reason))
-                .unwrap_or(DEFAULT_REASON);
-            return Err(PatValidationError::rejected(reason));
         }
-
-        answer
-            .get("identity_id")
-            .and_then(Value::as_str)
-            .and_then(|identity| Uuid::parse_str(identity).ok())
-            .ok_or_else(|| {
-                // The value itself stays out of the log: it is whatever the
-                // endpoint said, and it said something unexpected.
-                tracing::warn!("slauth PAT validation answered valid without a UUID identity_id");
-                PatValidationError::unavailable(SERVICE_ERROR)
-            })
+        body.extend_from_slice(&chunk);
     }
+
+    if status == StatusCode::UNAUTHORIZED {
+        return Err(PatValidationError::rejected(INVALID_OR_EXPIRED));
+    }
+    if status != StatusCode::OK {
+        tracing::warn!(%status, "unexpected slauth PAT validation status");
+        return Err(PatValidationError::unavailable(SERVICE_ERROR));
+    }
+
+    let Ok(Value::Object(answer)) = serde_json::from_slice::<Value>(&body) else {
+        tracing::warn!("slauth PAT validation answered with something other than a JSON object");
+        return Err(PatValidationError::unavailable(SERVICE_ERROR));
+    };
+
+    // Python's `data.get("valid") is not True`: only the JSON literal
+    // `true` validates — not `"true"`, not `1`, and not an absent
+    // `valid` next to an `identity_id`.
+    if answer.get("valid") != Some(&Value::Bool(true)) {
+        // Only slauth's own vocabulary passes through: anything else is
+        // text from an endpoint answering unlike slauth, and it could be
+        // an echo of the request.
+        let reason = answer
+            .get("reason")
+            .and_then(Value::as_str)
+            .filter(|reason| SLAUTH_REASONS.contains(reason))
+            .unwrap_or(DEFAULT_REASON);
+        return Err(PatValidationError::rejected(reason));
+    }
+
+    answer
+        .get("identity_id")
+        .and_then(Value::as_str)
+        .and_then(|identity| Uuid::parse_str(identity).ok())
+        .ok_or_else(|| {
+            // The value itself stays out of the log: it is whatever the
+            // endpoint said, and it said something unexpected.
+            tracing::warn!("slauth PAT validation answered valid without a UUID identity_id");
+            PatValidationError::unavailable(SERVICE_ERROR)
+        })
 }
 
 /// A request that produced no complete response: a timeout, or any other
@@ -617,7 +784,8 @@ mod tests {
     fn the_default_timeout_is_five_seconds() {
         let validator = PatValidator::new("http://slauth.test/v", reqwest::Client::new());
 
-        assert_eq!(validator.timeout, Duration::from_secs(5));
+        let debug = format!("{validator:?}");
+        assert!(debug.contains("timeout: 5s"), "{debug}");
         assert_eq!(PAT_VALIDATION_TIMEOUT, Duration::from_secs(5));
     }
 
@@ -716,11 +884,15 @@ mod tests {
             reqwest::Client::new(),
         )
         .expect("a URL is configured");
-        assert_eq!(
-            &*validator.validate_url,
-            "https://auth.test/api/v1/pat/validate"
+        let debug = format!("{validator:?}");
+        assert!(
+            debug.contains(r#"validate_url: "https://auth.test/api/v1/pat/validate""#),
+            "{debug}"
         );
-        assert_eq!(validator.timeout, PAT_VALIDATION_TIMEOUT);
+        assert!(
+            debug.contains(&format!("timeout: {PAT_VALIDATION_TIMEOUT:?}")),
+            "{debug}"
+        );
     }
 
     #[tokio::test]

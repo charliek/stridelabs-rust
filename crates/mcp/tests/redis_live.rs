@@ -16,8 +16,9 @@ use redis::aio::MultiplexedConnection;
 use serde_json::json;
 use stridelabs_auth::{PatValidator, SLAUTH_PAT_PREFIX};
 use stridelabs_mcp::{
-    pat_cache_key, CachedPat, CredentialVerifier, PatCache, RateClass, RateLimit, RateLimiter,
-    RedisPatCache, RedisRateLimiter, SlauthPatCredential, Window, RATE_LIMIT_LOG_TARGET,
+    introspected_pat_cache_key, pat_cache_key, CachedIntrospection, CachedPat, CredentialVerifier,
+    PatCache, RateClass, RateLimit, RateLimiter, RedisPatCache, RedisRateLimiter,
+    SlauthPatCredential, Window, RATE_LIMIT_LOG_TARGET,
 };
 use stridelabs_redis::RedisHandle;
 use stridelabs_testing::{require_redis, RedisServer};
@@ -535,6 +536,34 @@ fn cache(server: &RedisServer, prefix: &str) -> RedisPatCache {
         RedisHandle::open(server.url()).expect("the probed URL"),
         prefix,
     )
+}
+
+#[tokio::test]
+async fn an_introspected_entry_round_trips_with_its_scope_and_ttl() {
+    let server = server().await;
+    let prefix = unique_prefix("pat-introspected");
+    let cache = cache(&server, &prefix);
+    let identity = Uuid::parse_str(IDENTITY).unwrap();
+    let key = introspected_pat_cache_key(&pat(), "https://imgmcp.example.com/mcp");
+
+    assert_eq!(cache.get_introspection(&key).await, Ok(None));
+    for scope in [
+        None,
+        Some(vec![]),
+        Some(vec!["image:edit", "image:generate"]),
+    ] {
+        let scope = scope.map(|scope| scope.into_iter().map(str::to_owned).collect());
+        let entry = CachedIntrospection::new(identity, 1_760_000_120, scope);
+        cache
+            .set_introspection(&key, entry.clone(), Duration::from_secs(120))
+            .await
+            .expect("stored");
+        assert_eq!(cache.get_introspection(&key).await, Ok(Some(entry)));
+        assert!(cache.get(&key).await.is_err(), "not a validated entry");
+    }
+    let stored = format!("{prefix}:{key}");
+    let ttl = raw::<i64>(&server, &["PTTL", &stored]).await;
+    assert!((1..=120_000).contains(&ttl), "{ttl}");
 }
 
 #[tokio::test]
