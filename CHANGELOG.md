@@ -11,6 +11,8 @@ for a consumer's pin.
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-21
+
 ### slauth PATs by introspection, as this app (stridelabs-auth, stridelabs-mcp)
 
 slauth's `/api/v1/pat/validate` passes any valid PAT, whether or not its holder
