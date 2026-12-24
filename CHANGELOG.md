@@ -11,6 +11,8 @@ for a consumer's pin.
 
 ## [Unreleased]
 
+## [0.14.1] - 2026-12-24
+
 ### A slauth answer that names a member twice is no verdict (stridelabs-auth)
 
 `Introspector` and `PatValidator` read slauth's answer about a PAT with
