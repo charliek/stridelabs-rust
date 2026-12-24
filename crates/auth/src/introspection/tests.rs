@@ -325,6 +325,77 @@ async fn a_body_that_is_not_a_json_object_is_unavailable() {
     }
 }
 
+/// [`active`]'s text with `member` (JSON text, name and value) written once
+/// more, before the rest and after it: a parser that keeps the last copy and
+/// one that keeps the first each get their turn.
+fn repeated(member: &str) -> [String; 2] {
+    let answer = active().to_string();
+    let inside = &answer[1..answer.len() - 1];
+    [
+        format!("{{{member},{inside}}}"),
+        format!("{{{inside},{member}}}"),
+    ]
+}
+
+/// RFC 8259 leaves a repeated name undefined, so such an answer is no
+/// verdict: not active, and not refused either, whichever copy comes last.
+#[tokio::test]
+async fn an_answer_that_names_a_member_twice_is_unavailable() {
+    let inactive = r#""active":false"#;
+    let mut bodies = vec![
+        format!("{{{inactive},{inactive}}}"),
+        format!(r#"{{{inactive},"sub":"a","sub":"b"}}"#),
+    ];
+    for member in [
+        inactive.to_owned(),
+        // The same copy twice is as malformed as two that differ.
+        r#""active":true"#.to_owned(),
+        // `active`, spelled with an escape.
+        r#""\u0061ctive":false"#.to_owned(),
+        r#""sub":"6f1c1b7e-2d4f-4c55-9a51-0d7e2b1f3a10""#.to_owned(),
+        format!(r#""sub":"{IDENTITY}""#),
+        r#""aud":["other-app"]"#.to_owned(),
+        format!(r#""aud":"{AUDIENCE}""#),
+        r#""iss":"https://other.example.com""#.to_owned(),
+        format!(r#""iss":"{ISSUER}""#),
+        r#""exp":1"#.to_owned(),
+        r#""exp":4102444800"#.to_owned(),
+        // One this crate doesn't read: the answer is malformed all the same.
+        r#""iat":1"#.to_owned(),
+    ] {
+        bodies.extend(repeated(&member));
+    }
+    // `scope` is not in `active()`.
+    bodies.push(repeated(r#""scope":"a","scope":"b""#)[1].clone());
+    let mut read = Vec::new();
+    for body in bodies {
+        let outcome = outcome(ResponseTemplate::new(200).set_body_string(body.as_str())).await;
+        if outcome != Err(service_error()) {
+            read.push(format!("{body}: {outcome:?}"));
+        }
+    }
+    assert!(read.is_empty(), "read as a verdict:\n{}", read.join("\n"));
+}
+
+/// Only the answer's own members count: a name repeated inside a member this
+/// crate doesn't read, or used at two depths, decides nothing.
+#[tokio::test]
+async fn a_name_repeated_below_the_top_level_changes_nothing() {
+    for member in [
+        r#""ext":{"a":1,"a":2}"#,
+        r#""ext":{"active":false,"sub":"other"}"#,
+        r#""ext":[{"active":false},{"active":false}]"#,
+    ] {
+        for body in repeated(member) {
+            assert_eq!(
+                outcome(ResponseTemplate::new(200).set_body_string(body.as_str())).await,
+                Ok(pat(Some(4_102_444_800), None)),
+                "{body}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_body_over_the_limit_is_unavailable_and_one_at_it_is_read() {
     let padded = |len: usize| {
@@ -726,6 +797,14 @@ async fn failures_log_their_level_and_never_the_token_the_assertion_or_the_url()
             false,
         ),
         (error(200), "WARN", "other than a JSON object", false),
+        // The repeated name is the answer's own text, so it is not logged.
+        (
+            ResponseTemplate::new(200)
+                .set_body_string(format!(r#"{{"active":true,"{PAT}":1,"{PAT}":2}}"#)),
+            "WARN",
+            "names a member twice",
+            false,
+        ),
         (
             ok(active_with("aud", Some(json!([PAT])))),
             "ERROR",

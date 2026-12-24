@@ -11,6 +11,21 @@ for a consumer's pin.
 
 ## [Unreleased]
 
+### A slauth answer that names a member twice is no verdict (stridelabs-auth)
+
+`Introspector` and `PatValidator` read slauth's answer about a PAT with
+`serde_json`'s map, which keeps the last of two members with one name, so an
+answer saying `active` both ways was read by whichever came last (#83). slauth
+never writes one; this is hardening. **Nothing changes for a well-formed
+answer, and no API changes.** The workspace version moves to 0.14.1.
+
+- **Introspection**: a 200 that names any top-level member twice (`active`,
+  `sub`, `aud`, `iss`, `exp`, or one the crate doesn't read) is `Unavailable`,
+  the app's outage status: never active, and never `Rejected`, even with
+  `active: false` in both copies.
+- **`/api/v1/pat/validate`**, the default `PatValidator`: the same, for
+  `valid`, `identity_id`, `reason` and the rest.
+
 ## [0.14.0] - 2026-12-21
 
 ### slauth PATs by introspection, as this app (stridelabs-auth, stridelabs-mcp)

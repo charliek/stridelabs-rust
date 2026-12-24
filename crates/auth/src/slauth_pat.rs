@@ -35,7 +35,7 @@
 //! | a body over [`MAX_ANSWER_BYTES`] | `Unavailable("Authentication service error")` |
 //! | HTTP 401 | `Rejected("Invalid or expired PAT")` |
 //! | any other status but 200, a 3xx included | `Unavailable("Authentication service error")` |
-//! | a body that is not a JSON object | `Unavailable("Authentication service error")` |
+//! | a body that is not a JSON object, or names a member twice | `Unavailable("Authentication service error")` |
 //! | `valid` anything but `true` | `Rejected(<reason>)` for one of slauth's four reason codes, else `Rejected("Invalid token")` |
 //! | `identity_id` not a UUID | `Unavailable("Authentication service error")` |
 //! | otherwise | `Ok(identity_id)` |
@@ -56,6 +56,8 @@
 //!   an unhandled exception — and no slauth PAT is shaped like that.
 //! - JSON that is not an object is `Unavailable("Authentication service
 //!   error")`; Python's `data.get` raised an unhandled `AttributeError`.
+//! - So is an object that names a member twice, `valid` or any other;
+//!   Python's `json` kept the last copy.
 //! - `reason` passes through only as one of slauth's own codes
 //!   (`invalid_format`, `not_found`, `revoked`, `expired`: the whole of
 //!   slauth's vocabulary); anything else — another string, `null`, a
@@ -107,6 +109,7 @@ use reqwest::StatusCode;
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::answer;
 use crate::app_name::AppName;
 #[cfg(feature = "introspection")]
 use crate::config::redact_issuer;
@@ -521,8 +524,11 @@ async fn ask_validate(
         return Err(PatValidationError::unavailable(SERVICE_ERROR));
     }
 
-    let Ok(Value::Object(answer)) = serde_json::from_slice::<Value>(&body) else {
-        tracing::warn!("slauth PAT validation answered with something other than a JSON object");
+    let Some(answer) = answer::members(&body) else {
+        tracing::warn!(
+            "slauth PAT validation answered with something other than a JSON object, or one that \
+             names a member twice"
+        );
         return Err(PatValidationError::unavailable(SERVICE_ERROR));
     };
 
@@ -617,6 +623,12 @@ mod tests {
 
     fn answer(body: Value) -> ResponseTemplate {
         ResponseTemplate::new(200).set_body_json(body)
+    }
+
+    /// What validating [`PAT`] against a slauth answering `response` gives.
+    async fn outcome(response: ResponseTemplate) -> Result<Uuid, PatValidationError> {
+        let server = slauth(response, 1).await;
+        validator(&server).validate(PAT).await
     }
 
     /// The error validating [`PAT`] against a slauth answering `response`.
@@ -808,6 +820,30 @@ mod tests {
             let err = failure(ResponseTemplate::new(200).set_body_string(body)).await;
 
             assert_eq!(err, unavailable("Authentication service error"), "{body:?}");
+        }
+    }
+
+    /// No verdict, whichever copy comes last: neither the identity nor a
+    /// rejection.
+    #[tokio::test]
+    async fn an_answer_that_names_a_member_twice_is_a_service_error() {
+        const OTHER: &str = "6f1c1b7e-2d4f-4c55-9a51-0d7e2b1f3a10";
+        for members in [
+            format!(r#""valid":false,"valid":true,"identity_id":"{IDENTITY}""#),
+            format!(r#""valid":true,"valid":false,"identity_id":"{IDENTITY}""#),
+            format!(r#""valid":true,"valid":true,"identity_id":"{IDENTITY}""#),
+            format!(r#""valid":true,"identity_id":"{IDENTITY}","identity_id":"{OTHER}""#),
+            format!(r#""valid":true,"identity_id":null,"identity_id":"{IDENTITY}""#),
+            r#""valid":false,"reason":"revoked","reason":"expired""#.to_owned(),
+        ] {
+            let body = format!("{{{members}}}");
+            let outcome = outcome(ResponseTemplate::new(200).set_body_string(body.as_str())).await;
+
+            assert_eq!(
+                outcome,
+                Err(unavailable("Authentication service error")),
+                "{body}"
+            );
         }
     }
 
