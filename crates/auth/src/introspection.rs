@@ -16,7 +16,7 @@
 //! | 200, `active` is `true`, a UUID `sub`, the signer's issuer as `iss`, the expected audience in `aud` | `Ok(`[`ValidatedPat`]`)` |
 //! | 200, `active` is `false` | `Rejected("Invalid or expired PAT")`, whatever the cause |
 //! | 200 with anything else: `active` not a boolean, a wrong `iss` or `aud`, a malformed `sub`, `exp` or `scope` | `Unavailable("Authentication service error")`, and an `error` line |
-//! | any other status, a redirect, an oversized or unparseable body | `Unavailable("Authentication service error")` |
+//! | any other status, a redirect, an oversized or unparseable body, an object that names a member twice (any member, `active: false` or not) | `Unavailable("Authentication service error")` |
 //! | no complete answer within [`INTROSPECTION_TIMEOUT`] | `Unavailable("Authentication service timeout")` |
 //! | any other transport failure | `Unavailable("Authentication service unavailable")` |
 //!
@@ -61,6 +61,7 @@ use reqwest::StatusCode;
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
+use crate::answer;
 use crate::app_name::AppName;
 use crate::client_assertion::AssertionSigner;
 use crate::config::redact_url;
@@ -214,8 +215,11 @@ impl Introspector {
             }
             body.extend_from_slice(&chunk);
         }
-        let Ok(Value::Object(answer)) = serde_json::from_slice::<Value>(&body) else {
-            tracing::warn!("slauth introspection answered with something other than a JSON object");
+        let Some(answer) = answer::members(&body) else {
+            tracing::warn!(
+                "slauth introspection answered with something other than a JSON object, or one that \
+                 names a member twice"
+            );
             return Err(PatValidationError::unavailable(SERVICE_ERROR));
         };
 

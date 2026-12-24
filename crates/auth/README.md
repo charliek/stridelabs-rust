@@ -782,7 +782,7 @@ stridelabs-python's `PATValidator`, with its outcomes and its messages:
 | a body over 16 KiB (`slauth_pat::MAX_ANSWER_BYTES`) | `Unavailable("Authentication service error")` |
 | HTTP 401 | `Rejected("Invalid or expired PAT")` |
 | any other status but 200, a 3xx included | `Unavailable("Authentication service error")` |
-| a body that is not a JSON object | `Unavailable("Authentication service error")` |
+| a body that is not a JSON object, or names a member twice | `Unavailable("Authentication service error")` |
 | `valid` anything but `true` | `Rejected(<reason>)` for one of slauth's codes (`invalid_format`, `not_found`, `revoked`, `expired`), else `Rejected("Invalid token")` |
 | `identity_id` not a UUID | `Unavailable("Authentication service error")` |
 | otherwise | `Ok(identity_id)` |
@@ -867,7 +867,7 @@ the identity, `expires_at` (Unix seconds, if the PAT expires) and `scope`.
 | 200, `active` is `true`, a UUID `sub`, the signer's issuer as `iss`, the expected audience in `aud` | `Ok` | 200 |
 | 200, `active` is `false` | `Rejected("Invalid or expired PAT")`, whatever the cause | 401 |
 | 200 with anything else: `active` not a boolean, a wrong `iss` or `aud`, a malformed `sub`, `exp` or `scope` | `Unavailable`, and an `error` line naming the member | its outage status |
-| any other status, a redirect, a timeout (5 s for the whole call), a body over 16 KiB or not a JSON object | `Unavailable` | its outage status |
+| any other status, a redirect, a timeout (5 s for the whole call), a body over 16 KiB, not a JSON object, or one that names a member twice | `Unavailable` | its outage status |
 
 - **There is no fallback to `/api/v1/pat/validate`, and don't add one.** That
   route passes any valid PAT, so a fallback undoes the check whenever
