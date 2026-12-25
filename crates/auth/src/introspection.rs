@@ -51,20 +51,20 @@
 //! No error and no log line holds the token, the assertion, the body slauth
 //! answered with or the endpoint's URL, and `Debug` redacts the URL.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
 use reqwest::header::{HeaderValue, CONTENT_TYPE, USER_AGENT};
 use reqwest::StatusCode;
-use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use crate::answer;
 use crate::app_name::AppName;
 use crate::client_assertion::AssertionSigner;
 use crate::config::redact_url;
+use crate::json::Json;
 use crate::slauth_pat::{
     PatValidationError, ValidatedPat, INVALID_OR_EXPIRED, MAX_ANSWER_BYTES, SERVICE_ERROR,
     SERVICE_TIMEOUT, SERVICE_UNAVAILABLE,
@@ -261,39 +261,38 @@ impl Introspector {
 /// for an inactive one, and the first unacceptable member's name for an
 /// answer that is neither.
 fn read_answer(
-    answer: &Map<String, Value>,
+    answer: &BTreeMap<String, Json>,
     issuer: &str,
     audience: &str,
 ) -> Result<Option<ValidatedPat>, &'static str> {
     match answer.get("active") {
-        Some(Value::Bool(true)) => {}
-        Some(Value::Bool(false)) => return Ok(None),
+        Some(Json::Bool(true)) => {}
+        Some(Json::Bool(false)) => return Ok(None),
         _ => return Err("active"),
     }
-    if answer.get("iss").and_then(Value::as_str) != Some(issuer) {
+    if answer.get("iss").and_then(Json::as_str) != Some(issuer) {
         return Err("iss");
     }
     // An array from slauth; RFC 7662 also allows one string.
-    let names_audience = match answer.get("aud") {
-        Some(Value::String(aud)) => aud == audience,
-        Some(Value::Array(auds)) => {
-            auds.iter().all(Value::is_string) && auds.iter().any(|aud| aud == audience)
-        }
-        _ => false,
-    };
-    if !names_audience {
+    if !answer
+        .get("aud")
+        .is_some_and(|aud| aud.names_audience(audience))
+    {
         return Err("aud");
     }
     let identity = answer
         .get("sub")
-        .and_then(Value::as_str)
+        .and_then(Json::as_str)
         .and_then(|sub| Uuid::parse_str(sub).ok())
         .ok_or("sub")?;
     // Absent is "none"; present and not of its type is a malformed answer,
     // `null` included.
     let expires_at = answer
         .get("exp")
-        .map(|exp| exp.as_u64().ok_or("exp"))
+        .map(|exp| match exp {
+            Json::Integer(exp) => Ok(*exp),
+            _ => Err("exp"),
+        })
         .transpose()?;
     let scope = answer
         .get("scope")

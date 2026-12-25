@@ -17,6 +17,7 @@ use serde::Deserialize;
 
 use crate::config::{redact_issuer, SlauthConfig};
 use crate::error::{invalid_token, AuthError, UnusableReason};
+use crate::json::Json;
 use crate::jwks::JwksCache;
 use crate::screen::{kid_for_lookup, ScreenPolicy};
 
@@ -661,17 +662,17 @@ impl<'de> Deserialize<'de> for JsonType {
 /// [`Audience::IfPresent`]'s rule, on the payload of a token jsonwebtoken has
 /// just verified, read again with its own payload decoding.
 fn audience_if_present(token: &str, audience: &str) -> bool {
-    /// The `aud` member, `null` included: `Some(Value::Null)` is not absent.
+    /// The `aud` member, `null` included: `Some(Json::Other)` is not absent.
     #[derive(Deserialize)]
     struct AudMember {
         #[serde(default, deserialize_with = "present")]
-        aud: Option<serde_json::Value>,
+        aud: Option<Json>,
     }
 
     fn present<'de, D: serde::Deserializer<'de>>(
         deserializer: D,
-    ) -> Result<Option<serde_json::Value>, D::Error> {
-        serde_json::Value::deserialize(deserializer).map(Some)
+    ) -> Result<Option<Json>, D::Error> {
+        Json::deserialize(deserializer).map(Some)
     }
 
     // "Insecure" only in that it checks nothing: `decode` just did.
@@ -679,12 +680,7 @@ fn audience_if_present(token: &str, audience: &str) -> bool {
     match member.map(|member| member.aud) {
         None => false,
         Some(None) => true,
-        Some(Some(serde_json::Value::String(aud))) => aud == audience,
-        Some(Some(serde_json::Value::Array(auds))) => {
-            auds.iter().all(serde_json::Value::is_string)
-                && auds.iter().any(|aud| aud.as_str() == Some(audience))
-        }
-        Some(Some(_)) => false,
+        Some(Some(aud)) => aud.names_audience(audience),
     }
 }
 
@@ -2738,6 +2734,45 @@ mod tests {
         for (case, aud) in &cases {
             checked(&with_aud(aud.clone()), &not_validated)
                 .unwrap_or_else(|err| panic!("{case}, not validated: {err}"));
+        }
+    }
+
+    /// The raw-value object, which a `Value` reads as the audience inside it
+    /// when serde_json's `raw_value` is on (axum, a dev-dependency, turns it
+    /// on here), is an object: not the audience, and not a string in an
+    /// array. `Audience::Required` is jsonwebtoken's check, and refuses it
+    /// too.
+    #[test]
+    fn if_present_refuses_a_raw_value_audience() {
+        let marker =
+            |json: &str| format!(r#"{{"$serde_json::private::RawValue":{}}}"#, json!(json));
+        let string = marker(&format!("\"{AUDIENCE}\""));
+        assert_eq!(
+            serde_json::from_str::<Value>(&string).expect("parses"),
+            json!(AUDIENCE),
+            "serde_json's raw_value is on in this build"
+        );
+        let token = |aud: &str| {
+            mint_raw(&format!(
+                r#"{{"iss":"{ISSUER}","sub":"user_01TEST","exp":{},"aud":{aud}}}"#,
+                valid_exp()
+            ))
+        };
+        // The control: the same payload with a plain `aud` verifies.
+        checked(&token(&format!("\"{AUDIENCE}\"")), &if_present()).expect("a plain aud");
+        for aud in [
+            string.clone(),
+            marker(&format!("[\"{AUDIENCE}\"]")),
+            format!("[{string}]"),
+            format!("[\"{AUDIENCE}\",{string}]"),
+        ] {
+            assert_rejected(
+                checked(&token(&aud), &if_present()),
+                "audience is not accepted",
+                &aud,
+            );
+            let required = ClaimChecks::new(ISSUER, Audience::Required(AUDIENCE.into()));
+            assert!(checked(&token(&aud), &required).is_err(), "required: {aud}");
         }
     }
 

@@ -11,6 +11,30 @@ for a consumer's pin.
 
 ## [Unreleased]
 
+### An object is never read as the value inside it (stridelabs-auth)
+
+With serde_json's `raw_value` feature on anywhere in the build (axum and sqlx
+turn it on), a `serde_json::Value` reads
+`{"$serde_json::private::RawValue":"true"}` as `true`. v0.14.1 kept that marker
+from hiding a member's name, but not from standing in a member's place, so
+slauth's answer about a PAT was `active` with that object there (#87). Only the
+issuer writes these texts and it never writes one; this is hardening. **Nothing
+changes for a well-formed answer or token, and no API changes.** The workspace
+version moves to 0.14.2.
+
+The members a verdict is read from now take their JSON type from the text, so
+the marker is the object it is, whatever features are on:
+
+- **Introspection**: the marker as `active`, or in an active answer as `iss`,
+  `aud` (or one of its entries), `sub`, `exp` or `scope`, is `Unavailable`, the
+  app's outage status, as any other object there already was.
+- **`/api/v1/pat/validate`**, the default `PatValidator`: the marker holding
+  `true` as `valid` is `Rejected`, holding a UUID as `identity_id` it is
+  `Unavailable`, and holding a reason as `reason` it is not passed on, as for
+  any other object.
+- **`Audience::IfPresent`**: a token whose `aud` is the marker, or an array
+  holding it, is refused. `Audience::Required` always refused one.
+
 ## [0.14.1] - 2026-12-24
 
 ### A slauth answer that names a member twice is no verdict (stridelabs-auth)

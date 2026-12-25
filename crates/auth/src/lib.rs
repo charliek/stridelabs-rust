@@ -221,6 +221,7 @@ mod answer;
 pub mod app_name;
 pub mod config;
 pub mod error;
+mod json;
 pub mod jwks;
 pub mod pat;
 pub mod scope;

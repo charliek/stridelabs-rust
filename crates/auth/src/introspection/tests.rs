@@ -8,7 +8,7 @@ use aws_lc_rs::signature::KeyPair as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
-use serde_json::json;
+use serde_json::{json, Value};
 use tracing_subscriber::fmt::MakeWriter;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
@@ -375,6 +375,82 @@ async fn an_answer_that_names_a_member_twice_is_unavailable() {
         }
     }
     assert!(read.is_empty(), "read as a verdict:\n{}", read.join("\n"));
+}
+
+/// [`active`]'s text with `member` holding `value` (JSON text).
+fn active_with_text(member: &str, value: &str) -> String {
+    let rest = active_with(member, None).to_string();
+    format!("{{\"{member}\":{value},{}", &rest[1..])
+}
+
+/// serde_json's private raw-value marker around `json`.
+fn raw_value(json: &str) -> String {
+    format!(r#"{{"$serde_json::private::RawValue":{}}}"#, json!(json))
+}
+
+/// An object is never a member's value, whatever it holds. With serde_json's
+/// `raw_value` on, a `Value` reads the marker object as the JSON in its
+/// string, so each of these was once the member it wraps.
+#[tokio::test]
+async fn an_object_in_a_members_place_is_unavailable_marker_or_not() {
+    // Not vacuous: `raw_value` is on in this build (axum, a dev-dependency).
+    assert_eq!(
+        serde_json::from_str::<Value>(&raw_value("true")).expect("parses"),
+        json!(true),
+        "serde_json's raw_value is on in this build"
+    );
+    let mut read = Vec::new();
+    for (member, held) in [
+        ("active", "true".to_owned()),
+        ("active", "false".to_owned()),
+        ("iss", format!("\"{ISSUER}\"")),
+        ("aud", format!("\"{AUDIENCE}\"")),
+        ("aud", format!("[\"{AUDIENCE}\"]")),
+        ("sub", format!("\"{IDENTITY}\"")),
+        ("exp", "4102444800".to_owned()),
+        ("scope", "\"notes:read\"".to_owned()),
+    ] {
+        // The control: the same text outside an object is a verdict.
+        let plain =
+            outcome(ResponseTemplate::new(200).set_body_string(active_with_text(member, &held)))
+                .await;
+        assert_ne!(plain, Err(service_error()), "{member}: {held}");
+        for value in [raw_value(&held), format!(r#"{{"x":{held}}}"#)] {
+            let body = active_with_text(member, &value);
+            let outcome = outcome(ResponseTemplate::new(200).set_body_string(body.as_str())).await;
+            if outcome != Err(service_error()) {
+                read.push(format!("{body}: {outcome:?}"));
+            }
+        }
+    }
+    // One level down: an audience that is the object, beside one that isn't
+    // and alone.
+    let audience = raw_value(&format!("\"{AUDIENCE}\""));
+    for aud in [
+        format!("[{audience}]"),
+        format!("[\"{AUDIENCE}\",{audience}]"),
+        format!(r#"["{AUDIENCE}",{{"x":1}}]"#),
+    ] {
+        let body = active_with_text("aud", &aud);
+        let outcome = outcome(ResponseTemplate::new(200).set_body_string(body.as_str())).await;
+        if outcome != Err(service_error()) {
+            read.push(format!("{body}: {outcome:?}"));
+        }
+    }
+    assert!(read.is_empty(), "read as a verdict:\n{}", read.join("\n"));
+}
+
+/// A member no verdict reads may be any JSON, the marker object included.
+#[tokio::test]
+async fn an_object_in_a_member_nothing_reads_changes_nothing() {
+    for value in [raw_value("1"), r#"{"x":1}"#.to_owned()] {
+        let body = active_with_text("iat", &value);
+        assert_eq!(
+            outcome(ResponseTemplate::new(200).set_body_string(body.as_str())).await,
+            Ok(pat(Some(4_102_444_800), None)),
+            "{body}"
+        );
+    }
 }
 
 /// Only the answer's own members count: a name repeated inside a member this
