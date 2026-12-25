@@ -11,6 +11,8 @@ for a consumer's pin.
 
 ## [Unreleased]
 
+## [0.14.2] - 2026-12-24
+
 ### An object is never read as the value inside it (stridelabs-auth)
 
 With serde_json's `raw_value` feature on anywhere in the build (axum and sqlx
