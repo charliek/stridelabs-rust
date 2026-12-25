@@ -106,7 +106,7 @@ mod tests {
             br#"{"a":{"b":1,"b":2}}"#,
             br#"{"a":0,"b":-0,"c":1.0,"d":1e3,"e":18446744073709551616,"f":-9223372036854775808}"#,
             br#"{"a":"\"\u0041\n","b":[],"c":[[true,"x"],null,{}],"d":false}"#,
-            // Refused by both.
+            // Refused by both (`1e400` unless `arbitrary_precision` is on).
             b"",
             b"[]",
             b"null",

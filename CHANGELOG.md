@@ -25,12 +25,13 @@ version moves to 0.14.2.
 The members a verdict is read from now take their JSON type from the text, so
 the marker is the object it is, whatever features are on:
 
-- **Introspection**: an object as `active`, `iss`, `aud` (or one of its
-  entries), `sub`, `exp` or `scope` is `Unavailable`, the app's outage status,
-  whatever it holds: never active, and never `Rejected`.
-- **`/api/v1/pat/validate`**, the default `PatValidator`: the marker as `valid`
-  is not `true` (`Rejected`), as `identity_id` it is no UUID (`Unavailable`),
-  and as `reason` it is not passed on, as for any other object.
+- **Introspection**: the marker as `active`, or in an active answer as `iss`,
+  `aud` (or one of its entries), `sub`, `exp` or `scope`, is `Unavailable`, the
+  app's outage status, as any other object there already was.
+- **`/api/v1/pat/validate`**, the default `PatValidator`: the marker holding
+  `true` as `valid` is `Rejected`, holding a UUID as `identity_id` it is
+  `Unavailable`, and holding a reason as `reason` it is not passed on, as for
+  any other object.
 - **`Audience::IfPresent`**: a token whose `aud` is the marker, or an array
   holding it, is refused. `Audience::Required` always refused one.
 

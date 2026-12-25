@@ -377,8 +377,7 @@ async fn an_answer_that_names_a_member_twice_is_unavailable() {
     assert!(read.is_empty(), "read as a verdict:\n{}", read.join("\n"));
 }
 
-/// [`active`]'s text with `member` holding `value` (JSON text), and
-/// `active` first, so an answer is not malformed for its order.
+/// [`active`]'s text with `member` holding `value` (JSON text).
 fn active_with_text(member: &str, value: &str) -> String {
     let rest = active_with(member, None).to_string();
     format!("{{\"{member}\":{value},{}", &rest[1..])
