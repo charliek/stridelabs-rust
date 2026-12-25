@@ -106,7 +106,6 @@ use std::time::Duration;
 
 use reqwest::header::{HeaderValue, AUTHORIZATION, CONTENT_LENGTH, USER_AGENT};
 use reqwest::StatusCode;
-use serde_json::Value;
 use uuid::Uuid;
 
 use crate::answer;
@@ -116,6 +115,7 @@ use crate::config::redact_issuer;
 use crate::config::{redact_url, SlauthConfig};
 #[cfg(feature = "introspection")]
 use crate::introspection::Introspector;
+use crate::json::Json;
 
 /// The prefix of every slauth-issued PAT.
 pub const SLAUTH_PAT_PREFIX: &str = "slp_live_";
@@ -535,13 +535,13 @@ async fn ask_validate(
     // Python's `data.get("valid") is not True`: only the JSON literal
     // `true` validates — not `"true"`, not `1`, and not an absent
     // `valid` next to an `identity_id`.
-    if answer.get("valid") != Some(&Value::Bool(true)) {
+    if answer.get("valid") != Some(&Json::Bool(true)) {
         // Only slauth's own vocabulary passes through: anything else is
         // text from an endpoint answering unlike slauth, and it could be
         // an echo of the request.
         let reason = answer
             .get("reason")
-            .and_then(Value::as_str)
+            .and_then(Json::as_str)
             .filter(|reason| SLAUTH_REASONS.contains(reason))
             .unwrap_or(DEFAULT_REASON);
         return Err(PatValidationError::rejected(reason));
@@ -549,7 +549,7 @@ async fn ask_validate(
 
     answer
         .get("identity_id")
-        .and_then(Value::as_str)
+        .and_then(Json::as_str)
         .and_then(|identity| Uuid::parse_str(identity).ok())
         .ok_or_else(|| {
             // The value itself stays out of the log: it is whatever the
@@ -581,7 +581,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Instant;
 
-    use serde_json::json;
+    use serde_json::{json, Value};
     use tracing_subscriber::fmt::MakeWriter;
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -844,6 +844,46 @@ mod tests {
                 Err(unavailable("Authentication service error")),
                 "{body}"
             );
+        }
+    }
+
+    /// serde_json's private raw-value marker, which a `Value` reads as the
+    /// JSON in its string when `raw_value` is on (axum, a dev-dependency,
+    /// turns it on here), is an object like any other: not `true`, not a
+    /// UUID and not a reason.
+    #[tokio::test]
+    async fn a_marker_object_is_read_as_any_object_is() {
+        let marker =
+            |json: &str| format!(r#"{{"$serde_json::private::RawValue":{}}}"#, json!(json));
+        let object = |json: &str| format!(r#"{{"x":{json}}}"#);
+        assert_eq!(
+            serde_json::from_str::<Value>(&marker("true")).expect("parses"),
+            json!(true),
+            "serde_json's raw_value is on in this build"
+        );
+        for wrap in [&marker as &dyn Fn(&str) -> String, &object] {
+            for (members, expected) in [
+                (
+                    format!(r#""valid":{},"identity_id":"{IDENTITY}""#, wrap("true")),
+                    rejected("Invalid token"),
+                ),
+                (
+                    format!(
+                        r#""valid":true,"identity_id":{}"#,
+                        wrap(&format!("\"{IDENTITY}\""))
+                    ),
+                    unavailable("Authentication service error"),
+                ),
+                (
+                    format!(r#""valid":false,"reason":{}"#, wrap("\"revoked\"")),
+                    rejected("Invalid token"),
+                ),
+            ] {
+                let body = format!("{{{members}}}");
+                let outcome =
+                    outcome(ResponseTemplate::new(200).set_body_string(body.as_str())).await;
+                assert_eq!(outcome, Err(expected), "{body}");
+            }
         }
     }
 

@@ -5,68 +5,93 @@
 //! RFC 8259 leaves their meaning undefined, so two readers of the same bytes
 //! can disagree. An answer that decides whether a token is let in is not
 //! read either way: it is malformed, as text that is not JSON is.
+//!
+//! Nor is a member read through `serde_json`'s `Value`, which can take an
+//! object for what it holds ([`crate::json`]).
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::fmt;
 
-use serde::de::{Deserialize, Deserializer, Error as _, IgnoredAny, MapAccess, Visitor};
-use serde_json::{Map, Value};
+use serde::de::{Deserialize, Deserializer, Error as _, MapAccess, Visitor};
+use serde_json::Value;
+
+use crate::json::Json;
 
 /// `body` as an object's members, or `None` when it is not one JSON object or
 /// names a member twice, whether or not the caller reads that member.
 ///
 /// Names are compared as decoded (`"\u0061ctive"` is `active`). Only the top
-/// level is checked: every member the callers read is a string, a number, a
-/// boolean or an array of strings, so no name inside a nested object can
-/// reach a verdict.
+/// level is checked: a nested object is [`Json::Other`], so no name inside
+/// one can reach a verdict.
 ///
-/// The names are a pass of their own, before the `Value` the members come
-/// from, so this only ever refuses more than a `Value` does.
-pub(crate) fn members(body: &[u8]) -> Option<Map<String, Value>> {
-    let Names(names) = serde_json::from_slice(body).ok()?;
-    let Ok(Value::Object(members)) = serde_json::from_slice(body) else {
+/// The body must also be an object to a `Value`, with the same names, so this
+/// only ever refuses more than a `Value` does.
+pub(crate) fn members(body: &[u8]) -> Option<BTreeMap<String, Json>> {
+    let Members(members) = serde_json::from_slice(body).ok()?;
+    let Ok(Value::Object(object)) = serde_json::from_slice(body) else {
         return None;
     };
-    // With serde_json's `raw_value` on in the graph (axum turns it on), a
-    // `Value` replaces `{"$serde_json::private::RawValue":"…"}` with what the
-    // string holds, whose names the pass above never saw. So the two must
-    // agree on every name.
-    (names.len() == members.len() && names.iter().all(|name| members.contains_key(name)))
+    // With `raw_value` on, a `Value` replaces a whole body that is the marker
+    // object with what its string holds, whose names the pass above never saw.
+    (members.len() == object.len() && members.keys().all(|name| object.contains_key(name)))
         .then_some(members)
 }
 
-/// An object's names, none repeated.
-struct Names(BTreeSet<String>);
+/// An object's members, no name repeated.
+struct Members(BTreeMap<String, Json>);
 
-impl<'de> Deserialize<'de> for Names {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Names, D::Error> {
-        struct NamesVisitor;
+impl<'de> Deserialize<'de> for Members {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Members, D::Error> {
+        struct MembersVisitor;
 
-        impl<'de> Visitor<'de> for NamesVisitor {
-            type Value = Names;
+        impl<'de> Visitor<'de> for MembersVisitor {
+            type Value = Members;
 
             fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
                 formatter.write_str("a JSON object")
             }
 
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Names, A::Error> {
-                let mut names = BTreeSet::new();
-                while let Some((name, IgnoredAny)) = map.next_entry::<String, IgnoredAny>()? {
-                    if !names.insert(name) {
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Members, A::Error> {
+                let mut members = BTreeMap::new();
+                while let Some((name, value)) = map.next_entry::<String, Json>()? {
+                    if members.insert(name, value).is_some() {
                         return Err(A::Error::custom("a member named twice"));
                     }
                 }
-                Ok(Names(names))
+                Ok(Members(members))
             }
         }
 
-        deserializer.deserialize_map(NamesVisitor)
+        deserializer.deserialize_map(MembersVisitor)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A `Value` as [`Json`] holds it.
+    fn as_json(value: Value) -> Json {
+        match value {
+            Value::Bool(value) => Json::Bool(value),
+            Value::Number(number) => number.as_u64().map_or(Json::Other, Json::Integer),
+            Value::String(text) => Json::String(text),
+            Value::Array(items) => Json::Array(items.into_iter().map(as_json).collect()),
+            Value::Null | Value::Object(_) => Json::Other,
+        }
+    }
+
+    fn read_by_value(body: &[u8]) -> Option<BTreeMap<String, Json>> {
+        match serde_json::from_slice(body) {
+            Ok(Value::Object(object)) => Some(
+                object
+                    .into_iter()
+                    .map(|(name, value)| (name, as_json(value)))
+                    .collect(),
+            ),
+            _ => None,
+        }
+    }
 
     /// For an object that names each member once, exactly what
     /// `serde_json::Value` reads, and for anything that isn't an object or
@@ -79,6 +104,8 @@ mod tests {
             br#"{"a":null,"b":-1,"c":1.5,"d":18446744073709551615,"e":{"f":[{}]}}"#,
             br#"{"\u0061":"\ud83d\ude00","A":1,"":2}"#,
             br#"{"a":{"b":1,"b":2}}"#,
+            br#"{"a":0,"b":-0,"c":1.0,"d":1e3,"e":18446744073709551616,"f":-9223372036854775808}"#,
+            br#"{"a":"\"\u0041\n","b":[],"c":[[true,"x"],null,{}],"d":false}"#,
             // Refused by both.
             b"",
             b"[]",
@@ -88,16 +115,20 @@ mod tests {
             br#"{"a":1}{"a":1}"#,
             br#"{"a":1,}"#,
             br#"{"a":1e400}"#,
+            br#"{"a":{"b":1e400}}"#,
+            br#"{"a":[{"b":1e400}]}"#,
+            b"{\"a\":{\"b\":\"\xff\"}}",
             br#"{"a":tr"#,
             b"{\"a\":\"\xff\"}",
             b"{\"\xff\":1}",
             b"\xef\xbb\xbf{}",
         ] {
-            let value = match serde_json::from_slice(body) {
-                Ok(Value::Object(object)) => Some(object),
-                _ => None,
-            };
-            assert_eq!(members(body), value, "{}", body.escape_ascii());
+            assert_eq!(
+                members(body),
+                read_by_value(body),
+                "{}",
+                body.escape_ascii()
+            );
         }
     }
 
@@ -127,17 +158,42 @@ mod tests {
             r#"{\"active\":false,\"active\":true,\"$serde_json::private::RawValue\":null}"#,
         ] {
             let body = format!(r#"{{"$serde_json::private::RawValue":"{hidden}"}}"#);
-            let answer = members(body.as_bytes());
-            assert!(
-                answer.is_none_or(|answer| !answer.contains_key("active")),
-                "{body}"
-            );
+            // `raw_value` is on in this build (axum, a dev-dependency), so a
+            // `Value` sees the hidden names and the two readings disagree.
+            assert_eq!(members(body.as_bytes()), None, "{body}");
         }
         for marker in ["RawValue", "Number"] {
             let body = format!(r#"{{"$serde_json::private::{marker}":null,"valid":true}}"#);
-            let value = serde_json::from_str::<Value>(&body).ok();
-            let answer = members(body.as_bytes()).map(Value::Object);
-            assert_eq!(answer, value, "{body}");
+            assert_eq!(
+                members(body.as_bytes()),
+                read_by_value(body.as_bytes()),
+                "{body}"
+            );
+        }
+    }
+
+    /// As a member's value, or in an array, the marker object is an object.
+    /// What a `Value` can't read in one is still refused.
+    #[test]
+    fn a_marker_object_is_an_object_wherever_it_stands() {
+        let marker = r#"{"$serde_json::private::RawValue":"true"}"#;
+        let body = format!(r#"{{"a":{marker},"b":[true,{marker}],"c":{{"d":{marker}}}}}"#);
+        let expected = [
+            ("a", Json::Other),
+            ("b", Json::Array(vec![Json::Bool(true), Json::Other])),
+            ("c", Json::Other),
+        ]
+        .map(|(name, value)| (name.to_owned(), value));
+        assert_eq!(members(body.as_bytes()), Some(expected.into()));
+        for body in [
+            r#"{"a":{"$serde_json::private::RawValue":"tr"}}"#,
+            r#"{"a":{"$serde_json::private::RawValue":null}}"#,
+        ] {
+            assert_eq!(
+                members(body.as_bytes()),
+                read_by_value(body.as_bytes()),
+                "{body}"
+            );
         }
     }
 }
