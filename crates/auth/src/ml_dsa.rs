@@ -16,6 +16,7 @@ use aws_lc_rs::signature::{UnparsedPublicKey, ML_DSA_44};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use jsonwebtoken::errors::ErrorKind;
+use jsonwebtoken::jwk::Jwk;
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Validation};
 use serde::de::{DeserializeOwned, Deserializer, MapAccess, Visitor};
 use serde::Deserialize;
@@ -42,13 +43,15 @@ pub(crate) struct Header {
 impl Header {
     /// `json` as an ML-DSA-44 token's header, or `None` when it is not one:
     /// not one JSON object, a member named twice (whichever it is), another
-    /// `alg`, or a `kid` or `typ` that is neither a string nor `null`, which
-    /// is read as absent, as jsonwebtoken reads it.
+    /// `alg`, a `kid` or `typ` that is neither a string nor `null`, which
+    /// is read as absent, as jsonwebtoken reads it, or another member that
+    /// jsonwebtoken would refuse the header for ([`OtherMembers`]).
     pub(crate) fn read(json: &[u8]) -> Option<Header> {
         let mut members = members(json)?;
         if members.get("alg").and_then(Json::as_str) != Some(NAME) {
             return None;
         }
+        serde_json::from_slice::<OtherMembers>(json).ok()?;
         let mut text = |name| match members.remove(name) {
             None | Some(Json::Null) => Some(None),
             Some(Json::String(text)) => Some(Some(text)),
@@ -75,6 +78,26 @@ impl Header {
         };
         Header::read(&URL_SAFE_NO_PAD.decode(header).ok()?)
     }
+}
+
+/// The members no verdict reads, with the types jsonwebtoken's `Header` gives
+/// them: a header that has one of another type is refused before the key
+/// lookup, as an RS256 token's is, not after a fetch.
+#[derive(Deserialize)]
+#[expect(dead_code, reason = "read for their types alone")]
+struct OtherMembers {
+    cty: Option<String>,
+    jku: Option<String>,
+    jwk: Option<Jwk>,
+    x5u: Option<String>,
+    x5c: Option<Vec<String>>,
+    x5t: Option<String>,
+    #[serde(rename = "x5t#S256")]
+    x5t_s256: Option<String>,
+    enc: Option<String>,
+    zip: Option<String>,
+    url: Option<String>,
+    nonce: Option<String>,
 }
 
 /// A published ML-DSA-44 public key, of the right length by construction.

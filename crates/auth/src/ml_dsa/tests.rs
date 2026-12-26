@@ -786,6 +786,24 @@ async fn the_tokens_own_header_is_judged_as_an_rs256_ones_is() {
     let typed = both().with_access_token_type(true);
     let mut seen = std::collections::BTreeSet::new();
     let kid = r#""kid":"KID""#;
+    // The members no verdict reads, each with values of every type.
+    let other_members = [
+        "cty", "jku", "jwk", "x5u", "x5c", "x5t", "x5t#S256", "enc", "zip", "url", "nonce",
+    ]
+    .into_iter()
+    .flat_map(|name| {
+        let values = [
+            r#""text""#,
+            "1",
+            "null",
+            "true",
+            "{}",
+            r#"["text"]"#,
+            "[1]",
+            r#"{"kty":"oct","k":"AA"}"#,
+        ];
+        values.map(|value| format!(r#"{kid},"typ":"at+jwt","{name}":{value}"#))
+    });
     for members in [
         String::new(),
         kid.to_owned(),
@@ -811,7 +829,10 @@ async fn the_tokens_own_header_is_judged_as_an_rs256_ones_is() {
         format!(r#"{kid},"typ":"at+jwt","x":1e400"#),
         format!(r#"{kid},"typ":"at+jwt"}}{{"#),
         format!(r#"{kid},"typ":"at+jwt","alg":"ALG""#),
-    ] {
+    ]
+    .into_iter()
+    .chain(other_members)
+    {
         for alg in [r#""ALG""#, r#"["ALG"]"#, "5", "null"] {
             let header = |name: &str, kid: &str| {
                 format!(r#"{{"alg":{alg},{members}}}"#)
@@ -840,6 +861,28 @@ async fn the_tokens_own_header_is_judged_as_an_rs256_ones_is() {
     ] {
         assert!(seen.contains(verdict), "never {verdict:?}: {seen:?}");
     }
+}
+
+/// A header with a member of the wrong type is the token's defect, whoever
+/// reads it: no fetch, and no outage's error, over a cache that has no keys and
+/// an issuer that is down.
+#[tokio::test]
+async fn a_header_member_of_the_wrong_type_is_refused_before_any_lookup() {
+    let server = MockServer::start().await;
+    let cache = cache(&server);
+    for member in [r#""cty":1"#, r#""x5c":"text""#, r#""jwk":1"#] {
+        let header = format!(r#"{{"alg":"ML-DSA-44","kid":"{}",{member}}}"#, ml_kid());
+        let token =
+            MlDsaTestKey::primary().mint_raw(&header, claims().build().to_string().as_bytes());
+        for screen in SCREENS {
+            refused(
+                verdict(&cache, &token, screen, &both()).await,
+                MALFORMED,
+                member,
+            );
+        }
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
 }
 
 /// Where an ML-DSA-44 token's header is read more strictly than jsonwebtoken

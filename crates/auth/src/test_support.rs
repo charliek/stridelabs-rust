@@ -235,8 +235,7 @@ impl MlDsaTestKey {
     }
 
     /// Sign `claims` as an ML-DSA-44 JWT carrying this key's `kid`, typed
-    /// `at+jwt`: slauth signs nothing but access tokens with this algorithm.
-    /// (An RS256 [`TestKey::mint`] writes `JWT`.)
+    /// `at+jwt`. (An RS256 [`TestKey::mint`] writes `JWT`.)
     pub fn mint<T: Serialize>(&self, claims: &T) -> String {
         self.mint_with_kid(self.kid, claims)
     }
