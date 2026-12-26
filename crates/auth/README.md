@@ -441,16 +441,18 @@ that says nothing answers every token exactly as before, errors included.
 as RFC 9964 writes them: a header `alg` of `ML-DSA-44`, and an `AKP` key.
 
 ```rust
-use stridelabs_auth::{Audience, ClaimChecks, JwksCache, ScreenPolicy, SigningAlgorithm, Verifier};
+use stridelabs_auth::{Audience, ClaimChecks, JwksCache, SigningAlgorithm, Verifier};
 
 // Accept both, RS256 and ML-DSA-44:
 let checks = ClaimChecks::new(issuer, Audience::Required("my-service".into()))
     .with_slauth_algorithms();
-let cache = JwksCache::new(jwks_url, http_client.clone());
-let verifier = Verifier::with_cache(checks.clone(), cache);
+let verifier = Verifier::with_cache(checks, JwksCache::new(jwks_url, http_client.clone()));
 
-// Later, ML-DSA-44 alone:
-let checks = checks.with_algorithms([SigningAlgorithm::MlDsa44]);
+// In a later release, ML-DSA-44 alone. Build the verifier from these checks:
+// one that is already built keeps the algorithms it was given.
+let checks = ClaimChecks::new(issuer, Audience::Required("my-service".into()))
+    .with_algorithms([SigningAlgorithm::MlDsa44]);
+let verifier = Verifier::with_cache(checks, JwksCache::new(jwks_url, http_client.clone()));
 ```
 
 A `Verifier::new` verifier opts in as
