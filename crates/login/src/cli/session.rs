@@ -9,8 +9,10 @@
 //!   lock, after reading the file again, and only if it is still due;
 //! - there is room for the new login on the disk before the token is spent,
 //!   and the new login is stored before its access token is handed out;
-//! - a refresh that got no whole answer is repeated once with the same token,
-//!   inside those 30 seconds, and then given up;
+//! - a refresh whose answer was lost or settled nothing
+//!   ([`TokenError::is_transient`](crate::TokenError::is_transient)) is
+//!   repeated once with the same token, inside those 30 seconds, and then
+//!   given up;
 //! - it happens ahead of the expiry, so one that is slow or fails still leaves
 //!   a token that works.
 //!

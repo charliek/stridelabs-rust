@@ -130,7 +130,8 @@ if let Some(out) = session.sign_out().await? {
   ask once with `access_token_after_refusal` and believe a second 401.
 - **Any number of processes share one login.** A refresh happens under a lock
   on the file, once; the others wait and take its result. A refresh token is
-  presented again only when its answer was lost.
+  presented once more when its answer was lost or settled nothing (a 503, or a
+  proxy's 404): the rule is under "The login file".
 - **Only `invalid_grant` ends a login** (`SessionError::Ended`): the file is
   deleted and the person signs in again. After any other failure it is kept:
   `Unavailable` is worth trying again later, also in a long wait, and `Refused`
@@ -186,8 +187,12 @@ the reading to after the writing. To refresh, in this order:
    the new login may need (the present one's size and 16 KiB), and sync it. A
    disk that is full then nearly always shows itself now, not once the refresh
    token is spent. Setting the file's length alone reserves nothing.
-3. Present the refresh token. If the answer is lost, present the same one once
-   more at most, within slauth's 30 seconds.
+3. Present the refresh token. Three answers settle it: a 2xx with a valid
+   Bearer token response (RFC 6749, 5.1); a 4xx other than 429 with an OAuth
+   error, of which `invalid_grant` alone ends the login; and a redirect, which
+   is not followed. After anything else, no answer and a 5xx with an OAuth
+   error included, present the same one once more at most, within slauth's 30
+   seconds.
 4. Write the new login into that file, cut it to size, sync it, and rename it
    over the old one. Only then use the new access token.
 5. Sync the directory, and after deleting a login too: otherwise a crash can
