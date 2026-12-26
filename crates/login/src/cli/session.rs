@@ -372,9 +372,11 @@ impl Session {
     /// the provider answers. `None` when nobody was signed in.
     pub async fn sign_out(&self) -> Result<Option<SignedOut>, SessionError> {
         // Nothing to lock for, or to make a directory for.
-        if let Ok(None) = self.file.read() {
+        if !self.file.has_directory() {
             return Ok(None);
         }
+        // Even with no login there: a sign-in that was killed as it was stored
+        // can have left its tokens, and whoever takes the lock sweeps them.
         let locked = self.file.lock(self.policy.lock).await?;
         let outcome = match locked.read() {
             Ok(None) => return Ok(None),

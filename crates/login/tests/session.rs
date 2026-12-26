@@ -377,7 +377,15 @@ async fn signing_out_revokes_and_forgets() {
     assert_eq!(form["token_type_hint"], "refresh_token");
     assert!(!issuer.world().is_alive(&refresh_token));
     assert!(!file(dir.path()).path().exists());
+    // Nor does one that was killed as it stored the first login leave any.
+    let left_over = file(dir.path()).path().with_extension("0123.tmp");
+    fs::write(&left_over, "rt-canary").unwrap();
     assert!(session.sign_out().await.unwrap().is_none());
+    assert!(!left_over.exists());
+
+    let nowhere = dir.path().join("none");
+    assert!(cli::session(&nowhere).sign_out().await.unwrap().is_none());
+    assert!(!nowhere.exists(), "nothing is made to sign nobody out");
 }
 
 #[tokio::test]

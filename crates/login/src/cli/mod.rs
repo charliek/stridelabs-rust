@@ -25,7 +25,7 @@ mod sign_in;
 mod store;
 
 pub use clock::{Clock, SystemClock};
-pub use config::{ClientConfig, ConfigError};
+pub use config::ClientConfig;
 pub use device::{begin_device, DeviceError, PendingDevice};
 pub use id_token::Account;
 pub use loopback::ListenerOptions;

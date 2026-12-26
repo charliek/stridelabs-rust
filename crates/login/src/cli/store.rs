@@ -111,6 +111,10 @@ impl LoginFile {
         &self.path
     }
 
+    pub(crate) fn has_directory(&self) -> bool {
+        self.path.parent().is_some_and(Path::exists)
+    }
+
     /// A rename or a removal lasts through a crash once the directory is
     /// synced. It has happened either way, so a file system that can't do that
     /// has not failed.
@@ -689,7 +693,6 @@ mod tests {
         fs::write(&orphan, "x").unwrap();
         fs::write(&not_ours, "x").unwrap();
         drop(locked);
-        // Whatever the lock is taken for: a sign-out must leave none either.
         let _locked = file.lock(NOW).await.unwrap();
         assert!(!orphan.exists());
         assert!(not_ours.exists(), "its lock is another's");

@@ -306,7 +306,7 @@ pub(crate) fn received(expected: &Expected, query: &str) -> Option<Result<Secret
         Redirect::OtherIssuer => Err(CallbackError::OtherIssuer),
         Redirect::Error { error, .. } if error == "access_denied" => Err(CallbackError::Denied),
         Redirect::Error { error, description } => Err(CallbackError::Authorization {
-            error: error_code(&error),
+            error: error_code(&error).into(),
             description: description
                 .map(|text| prose(&text))
                 .filter(|text| !text.is_empty())

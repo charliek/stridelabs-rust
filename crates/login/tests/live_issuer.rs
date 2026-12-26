@@ -1,0 +1,297 @@
+//! Both halves against a live slauth of your own, over plain HTTP.
+//!
+//! Every test is `#[ignore]`d and **panics** when its variables are missing.
+//! Run them with
+//! `cargo test -p stridelabs-login --features cli,web --test live_issuer -- --ignored --skip device --skip helper`.
+//! Never against an environment that people use: they sign in, and sign out.
+//!
+//! - `STRIDELABS_TEST_ISSUER`: `http://…` (this workspace's reqwest has no
+//!   TLS);
+//! - `STRIDELABS_TEST_EMAIL` and `STRIDELABS_TEST_PASSWORD`: an account there,
+//!   with a grant for both clients' apps;
+//! - `STRIDELABS_TEST_CLI_CLIENT`, `…_CLI_SCOPE` and `…_CLI_RESOURCE`: a
+//!   native client, such as `falconer-cli`;
+//! - `STRIDELABS_TEST_WEB_CLIENT`, `…_WEB_REDIRECT` and `…_WEB_KEY` (the path
+//!   of a PKCS#8 PEM): a client that signs, such as the `sltemplate-web` of
+//!   slauth's fixtures.
+//!
+//! `the_device_grant` waits for a person: run it by its name, with
+//! `--nocapture`, against a slauth that has the grant.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::process::Command;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use reqwest::header::{COOKIE, LOCATION, ORIGIN, SET_COOKIE};
+use reqwest::redirect::Policy;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use stridelabs_auth::AssertionSigner;
+use stridelabs_login::cli::{
+    begin_device, sign_in, ClientConfig, Clock, ListenerOptions, LoginFile, Pages, Replaced,
+    Session, SessionError,
+};
+use stridelabs_login::web::{ClientAuth, WebClient, WebSignIn};
+use url::Url;
+
+fn required(name: &str) -> String {
+    let name = format!("STRIDELABS_TEST_{name}");
+    match std::env::var(&name) {
+        Ok(value) if !value.is_empty() => value,
+        _ => panic!("{name} is not set: these tests need a live issuer (see the file's header)"),
+    }
+}
+
+fn http() -> reqwest::Client {
+    let client = reqwest::Client::builder().redirect(Policy::none());
+    client.no_proxy().build().unwrap()
+}
+
+fn cli_config() -> ClientConfig {
+    let (issuer, client) = (required("ISSUER"), required("CLI_CLIENT"));
+    ClientConfig::new(issuer, client, required("CLI_SCOPE"))
+        .unwrap()
+        .with_resource(required("CLI_RESOURCE"))
+        .unwrap()
+}
+
+/// A browser with somebody signed in to slauth, as its pages would do it.
+#[derive(Clone)]
+struct Browser {
+    issuer: Url,
+    cookies: BTreeMap<String, String>,
+}
+
+impl Browser {
+    async fn signed_in() -> Self {
+        let issuer = Url::parse(&required("ISSUER")).unwrap();
+        let cookies = BTreeMap::new();
+        let mut browser = Self { issuer, cookies };
+        let who = json!({ "email": required("EMAIL"), "password": required("PASSWORD") });
+        browser.post("/api/v1/account/login", &who).await;
+        browser
+    }
+
+    async fn send(&mut self, request: reqwest::RequestBuilder) -> reqwest::Response {
+        let pairs = self.cookies.iter().map(|(n, v)| format!("{n}={v}"));
+        let line = pairs.collect::<Vec<_>>().join("; ");
+        let answer = request.header(COOKIE, line).send().await.unwrap();
+        for cookie in answer.headers().get_all(SET_COOKIE) {
+            let pair = cookie.to_str().unwrap().split(';').next().unwrap();
+            let (name, value) = pair.split_once('=').unwrap();
+            self.cookies.insert(name.into(), value.into());
+        }
+        answer
+    }
+
+    async fn post(&mut self, path: &str, body: &Value) -> Value {
+        let request = http()
+            .post(self.issuer.join(path).unwrap())
+            .header(ORIGIN, self.issuer.origin().ascii_serialization())
+            .header("content-type", "application/json")
+            .body(body.to_string());
+        let answer = self.send(request).await;
+        assert!(answer.status().is_success(), "{path}: {}", answer.status());
+        let body = answer.bytes().await.unwrap();
+        serde_json::from_slice(&body).unwrap_or_default()
+    }
+
+    /// Open the address, say yes on the consent page if it shows, and give
+    /// back the address the app is called at.
+    async fn approve(mut self, address: &str) -> Url {
+        let mut at = Url::parse(address).unwrap();
+        for _ in 0..12 {
+            let answer = self.send(http().get(at.clone())).await;
+            let status = answer.status();
+            assert!(status.is_redirection(), "{}: {status}", at.path());
+            at = at
+                .join(answer.headers()[LOCATION].to_str().unwrap())
+                .unwrap();
+            if at.path() == "/consent" {
+                let flow = at.query_pairs().find(|(name, _)| name == "flow");
+                let flow = json!({ "flow": flow.unwrap().1 });
+                let next = self.post("/api/v1/oauth/consent/accept", &flow).await;
+                at = Url::parse(next["redirect_to"].as_str().unwrap()).unwrap();
+            }
+            assert_ne!(at.path(), "/login", "nobody is signed in");
+            let has = |name: &str| at.query_pairs().any(|(n, _)| n == name);
+            if has("state") && (has("code") || has("error")) && at.path().ends_with("/callback") {
+                return at;
+            }
+        }
+        panic!("never sent back to the app");
+    }
+}
+
+/// A clock an hour on: the access token stored by the right one is over.
+#[derive(Debug)]
+struct Later;
+
+impl Clock for Later {
+    fn now(&self) -> SystemTime {
+        SystemTime::now() + Duration::from_secs(3600)
+    }
+}
+
+fn session(dir: &Path) -> Session {
+    Session::new(http(), LoginFile::for_client(dir, &cli_config()))
+}
+
+fn fingerprint(token: &str) -> String {
+    URL_SAFE_NO_PAD.encode(Sha256::digest(token))
+}
+
+fn on_disk(dir: &Path, name: &str) -> String {
+    let file = LoginFile::for_client(dir, &cli_config());
+    let login: Value = serde_json::from_slice(&std::fs::read(file.path()).unwrap()).unwrap();
+    login[name].as_str().unwrap().to_owned()
+}
+
+/// Present a refresh token as any client would; the OAuth error, if refused.
+async fn present(refresh_token: &str) -> Option<String> {
+    let form = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("grant_type", "refresh_token")
+        .append_pair("client_id", &required("CLI_CLIENT"))
+        .append_pair("refresh_token", refresh_token)
+        .finish();
+    let answer = http()
+        .post(format!("{}/oauth2/token", required("ISSUER")))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(form)
+        .send()
+        .await
+        .unwrap();
+    let body: Value = serde_json::from_slice(&answer.bytes().await.unwrap()).unwrap();
+    body["error"].as_str().map(str::to_owned)
+}
+
+const DIR: &str = "STRIDELABS_LOGIN_LIVE_DIR";
+
+/// One of the processes that [`a_command_line_signs_in`] starts. It says which
+/// token it got, and not the token.
+#[tokio::test]
+#[ignore = "started by a_command_line_signs_in"]
+async fn helper_process() {
+    let dir = std::env::var(DIR).expect("only another test starts this one");
+    let session = session(Path::new(&dir)).with_clock(Arc::new(Later));
+    let token = session.access_token().await.unwrap();
+    println!("\ngot={}", fingerprint(token.expose()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a live issuer"]
+async fn a_command_line_signs_in() {
+    let browser = Browser::signed_in().await;
+    let opener = move |url: &str| -> std::io::Result<()> {
+        let (browser, url) = (browser.clone(), url.to_owned());
+        tokio::spawn(async move {
+            let back = browser.approve(&url).await;
+            let page = http().get(back).send().await.unwrap();
+            assert!(page.status().is_success());
+        });
+        Ok(())
+    };
+    let options = ListenerOptions::new(Pages::new("Live test"));
+    let options = options.with_timeout(Duration::from_secs(30));
+    let config = cli_config().with_max_age(Duration::from_secs(300));
+    let signed_in = sign_in(&http(), &config, &opener, &options).await.unwrap();
+    assert_eq!(
+        signed_in.account.email.as_deref(),
+        Some(&*required("EMAIL"))
+    );
+
+    // The token is for the API that was asked for.
+    let claims = signed_in.access_token().expose().split('.').nth(1).unwrap();
+    let claims: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(claims).unwrap()).unwrap();
+    let resource = json!(required("CLI_RESOURCE"));
+    let aud = &claims["aud"];
+    assert!(
+        *aud == resource || aud.as_array().is_some_and(|a| a.contains(&resource)),
+        "{aud}"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let logins = dir.path().join("logins");
+    let session = session(&logins);
+    session.adopt(signed_in, Replaced::Revoke).await.unwrap();
+    let (first, spent) = (
+        on_disk(&logins, "access_token"),
+        on_disk(&logins, "refresh_token"),
+    );
+    assert_eq!(session.access_token().await.unwrap().expose(), first);
+
+    // Five processes at once, each finding the token over: one refresh.
+    let processes: Vec<_> = (0..5)
+        .map(|_| {
+            Command::new(std::env::current_exe().unwrap())
+                .args(["helper_process", "--exact", "--ignored", "--nocapture"])
+                .env(DIR, &logins)
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    for process in processes {
+        let said = String::from_utf8(process.wait_with_output().unwrap().stdout).unwrap();
+        let got = said.lines().find_map(|line| line.strip_prefix("got="));
+        let stored = fingerprint(&on_disk(&logins, "access_token"));
+        assert_eq!(got, Some(&*stored), "one token for all");
+    }
+    let refreshed = on_disk(&logins, "refresh_token");
+    assert!(
+        refreshed != spent && on_disk(&logins, "access_token") != first,
+        "both rotated"
+    );
+
+    let out = session.sign_out().await.unwrap().unwrap();
+    assert!(out.not_revoked.is_none(), "{:?}", out.not_revoked);
+    assert_eq!(out.account.unwrap().email, Some(required("EMAIL")));
+    let gone = session.access_token().await;
+    assert!(matches!(gone, Err(SessionError::NotSignedIn)));
+    // The provider knows it too: a copy of the token is no good.
+    assert_eq!(present(&refreshed).await.as_deref(), Some("invalid_grant"));
+}
+
+#[tokio::test]
+#[ignore = "needs a live issuer"]
+async fn a_server_signs_a_browser_in() {
+    let (issuer, client_id) = (required("ISSUER"), required("WEB_CLIENT"));
+    let pem = std::fs::read_to_string(required("WEB_KEY")).unwrap();
+    let key = AssertionSigner::from_pkcs8_pem(&client_id, &issuer, &pem).unwrap();
+    let client = WebClient::new(issuer, client_id, required("WEB_REDIRECT"), "openid email")
+        .unwrap()
+        .with_auth(ClientAuth::Assertion(key))
+        .unwrap();
+    let web = WebSignIn::new(client, http());
+    let (address, pending) = web.begin((), None).await.unwrap();
+    let back = Browser::signed_in().await.approve(address.expose()).await;
+    let signed_in = web.finish(&pending, back.query().unwrap()).await.unwrap();
+    assert_eq!(signed_in.identity.email, Some(required("EMAIL")));
+    assert!(!signed_in.identity.subject.is_empty());
+    let hint = Some(signed_in.id_token.expose());
+    let away = web.end_session_url(hint, "https://app.example/").await;
+    assert!(away.unwrap().is_some(), "slauth has a sign-out page");
+
+    // The code is good once.
+    assert!(web.finish(&pending, back.query().unwrap()).await.is_err());
+}
+
+#[tokio::test]
+#[ignore = "waits for a person, at a slauth with the device grant"]
+async fn the_device_grant() {
+    let pending = begin_device(&http(), &cli_config()).await.unwrap();
+    let (address, code) = (pending.verification_uri(), pending.user_code());
+    eprintln!("\nOpen {address} and type {code}\n");
+    let signed_in = pending.wait().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let session = session(dir.path());
+    session.adopt(signed_in, Replaced::Revoke).await.unwrap();
+    let again = session.with_clock(Arc::new(Later));
+    again.access_token().await.unwrap();
+    let out = again.sign_out().await.unwrap().unwrap();
+    assert!(out.not_revoked.is_none(), "{:?}", out.not_revoked);
+}

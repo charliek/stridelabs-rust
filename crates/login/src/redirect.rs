@@ -24,6 +24,8 @@ pub(crate) enum Redirect {
     /// An OAuth error, as it was sent.
     Error {
         error: String,
+        /// For the person at a command line; a server shows none of it.
+        #[cfg_attr(not(feature = "cli"), allow(dead_code))]
         description: Option<String>,
     },
     NoCode,

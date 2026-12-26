@@ -19,17 +19,46 @@ fn reorders(c: char) -> bool {
     matches!(c, '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
 }
 
-/// An OAuth error code as it is, or a fixed text for anything that isn't made
-/// like one, small letters and underscores: a token is not, so none is printed
-/// for an error. Never mended: what is decided by a code (`invalid_grant`
-/// deletes a login) must not be decided by something close to it.
-pub(crate) fn error_code(raw: &str) -> String {
-    let plain = |b: u8| b.is_ascii_lowercase() || b == b'_';
-    if !raw.is_empty() && raw.len() <= 64 && raw.bytes().all(plain) {
-        raw.to_string()
-    } else {
-        "an unreadable error".into()
-    }
+/// The error codes a sign-in, a token request or a revocation can meet: RFC
+/// 6749, 6750, 7009, 8628, 8707, 9101, 9449 and 9470, and OpenID Connect Core.
+const ERROR_CODES: [&str; 28] = [
+    "access_denied",
+    "account_selection_required",
+    "authorization_pending",
+    "consent_required",
+    "expired_token",
+    "insufficient_scope",
+    "insufficient_user_authentication",
+    "interaction_required",
+    "invalid_client",
+    "invalid_dpop_proof",
+    "invalid_grant",
+    "invalid_request",
+    "invalid_request_object",
+    "invalid_request_uri",
+    "invalid_scope",
+    "invalid_target",
+    "invalid_token",
+    "login_required",
+    "registration_not_supported",
+    "request_not_supported",
+    "request_uri_not_supported",
+    "server_error",
+    "slow_down",
+    "temporarily_unavailable",
+    "unauthorized_client",
+    "unsupported_grant_type",
+    "unsupported_response_type",
+    "unsupported_token_type",
+];
+
+/// An OAuth error code that has a meaning, or a fixed text for any other: it
+/// is printed and logged, and a provider can put anything there, a token too.
+/// Never mended: what is decided by a code (`invalid_grant` deletes a login)
+/// must not be decided by something close to it.
+pub(crate) fn error_code(raw: &str) -> &'static str {
+    let known = ERROR_CODES.into_iter().find(|code| *code == raw);
+    known.unwrap_or("an unknown error")
 }
 
 /// Whether a request can carry it as it is: printable ASCII, no space.
@@ -67,13 +96,13 @@ mod tests {
         assert_eq!(error_code("invalid_grant"), "invalid_grant");
         for odd in [
             "rt-canary-1",
+            "refresh_secret_canary",
             "Invalid_grant",
             "invalid_\ngrant",
             "invalid_grant ",
             "",
-            &"x".repeat(65),
         ] {
-            assert_eq!(error_code(odd), "an unreadable error");
+            assert_eq!(error_code(odd), "an unknown error");
         }
     }
 

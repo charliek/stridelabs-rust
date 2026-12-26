@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "OpenID Connect sign-in for StrideLabs command lines: loopback, paste, device grant, and one login shared by many processes"
+description = "OpenID Connect sign-in for StrideLabs command lines (loopback, paste, device grant, one login shared by many processes) and app servers (code exchange, ID token checks, cookies)"
 publish = false
 
 [features]
@@ -15,7 +15,11 @@ default = []
 # processes share. Unix only. No server crate and no JWT library: a
 # command-line binary compiles none of them (CI's guard).
 cli = ["_flow", "dep:rustix"]
-# Signing in, whoever does it. Not one to turn on by itself.
+# An app's own server: the code exchange, the ID token's checks (through
+# stridelabs-auth's `Verifier`), and cookies. aws-lc-rs signs the cookies: the
+# crypto backend stridelabs-auth already brings, so no crate joins the graph.
+web = ["_flow", "dep:aws-lc-rs", "dep:http", "dep:stridelabs-auth"]
+# What the two share. Not one to turn on by itself.
 _flow = ["dep:reqwest", "dep:serde", "dep:serde_json", "dep:sha2", "dep:thiserror", "dep:tokio", "dep:tracing", "dep:url"]
 
 [lints]
@@ -41,11 +45,14 @@ url = { workspace = true, optional = true }
 # command line should not compile process, signal and the rest for this.
 tokio = { version = "1", default-features = false, features = ["io-util", "macros", "net", "rt", "sync", "time"], optional = true }
 rustix = { workspace = true, features = ["fs", "process"], optional = true }
+stridelabs-auth = { workspace = true, features = ["client-assertion"], optional = true }
+http = { workspace = true, optional = true }
+aws-lc-rs = { workspace = true, optional = true }
 
 [dev-dependencies]
 # The fake issuer (tests/common) is an axum app on a loopback port.
 axum = { workspace = true }
-stridelabs-auth = { workspace = true, features = ["test-support"] }
+stridelabs-auth = { workspace = true, features = ["client-assertion", "test-support"] }
 tempfile = "3"
 tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber = { workspace = true }
@@ -69,3 +76,11 @@ required-features = ["cli"]
 [[test]]
 name = "logs"
 required-features = ["cli"]
+
+[[test]]
+name = "web"
+required-features = ["web"]
+
+[[test]]
+name = "live_issuer"
+required-features = ["cli", "web"]

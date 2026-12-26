@@ -2903,8 +2903,10 @@ dependencies = [
 name = "stridelabs-login"
 version = "0.14.2"
 dependencies = [
+ "aws-lc-rs",
  "axum",
  "base64 0.22.1",
+ "http",
  "rand 0.10.3",
  "reqwest",
  "rustix",

@@ -46,6 +46,14 @@ pub(crate) struct Document {
     revocation_endpoint: Option<String>,
     #[cfg(feature = "cli")]
     device_authorization_endpoint: Option<String>,
+    #[cfg(feature = "web")]
+    jwks_uri: Option<String>,
+    #[cfg(feature = "web")]
+    userinfo_endpoint: Option<String>,
+    #[cfg(feature = "web")]
+    end_session_endpoint: Option<String>,
+    #[cfg(feature = "web")]
+    pub token_endpoint_auth_methods_supported: Option<Vec<String>>,
     code_challenge_methods_supported: Option<Vec<String>>,
     /// The provider names itself on every redirect (RFC 9207), so one without
     /// `iss` did not come from it.
@@ -110,6 +118,8 @@ impl Document {
         let allowed = match rule {
             #[cfg(feature = "cli")]
             Rule::OnTheIssuersOrigin => url.origin() == issuer.origin(),
+            #[cfg(feature = "web")]
+            Rule::AsSecureAsTheIssuer => url.scheme() == "https" || issuer.scheme() == "http",
         };
         if allowed {
             Ok(Some(url))
@@ -160,6 +170,29 @@ impl Document {
             Rule::OnTheIssuersOrigin,
         )
     }
+
+    #[cfg(feature = "web")]
+    pub fn jwks(&self) -> Result<Url, DiscoveryError> {
+        self.required("jwks_uri", &self.jwks_uri, Rule::AsSecureAsTheIssuer)
+    }
+
+    #[cfg(feature = "web")]
+    pub fn userinfo(&self) -> Result<Option<Url>, DiscoveryError> {
+        self.endpoint(
+            "userinfo_endpoint",
+            &self.userinfo_endpoint,
+            Rule::AsSecureAsTheIssuer,
+        )
+    }
+
+    #[cfg(feature = "web")]
+    pub fn end_session(&self) -> Result<Option<Url>, DiscoveryError> {
+        self.endpoint(
+            "end_session_endpoint",
+            &self.end_session_endpoint,
+            Rule::AsSecureAsTheIssuer,
+        )
+    }
 }
 
 /// Where an endpoint may be.
@@ -169,9 +202,13 @@ pub(crate) enum Rule {
     /// so a wrong document must not be able to send it elsewhere.
     #[cfg(feature = "cli")]
     OnTheIssuersOrigin,
+    /// The web's: some providers (Google) spread their endpoints over hosts,
+    /// and nothing that lasts is sent to them.
+    #[cfg(feature = "web")]
+    AsSecureAsTheIssuer,
 }
 
-#[cfg(all(test, feature = "cli"))]
+#[cfg(all(test, feature = "cli", feature = "web"))]
 mod tests {
     use super::*;
     use serde_json::json;
@@ -242,5 +279,20 @@ mod tests {
             .token(Rule::OnTheIssuersOrigin)
             .is_err());
         assert_eq!(document(json!({})).revocation(), Ok(None));
+    }
+
+    #[test]
+    fn an_https_issuer_never_sends_the_web_to_plain_http() {
+        assert!(document(json!({})).jwks().is_ok(), "another https host");
+        for bad in ["http://127.0.0.1/k", "http://auth.example/k", "k"] {
+            assert!(
+                document(json!({ "jwks_uri": bad })).jwks().is_err(),
+                "{bad}"
+            );
+        }
+        let local = document(json!({
+            "issuer": "http://localhost:8100", "jwks_uri": "http://localhost:8100/k",
+        }));
+        assert!(local.jwks().is_ok());
     }
 }

@@ -90,7 +90,7 @@ pub(crate) fn refusal(answer: &Answer) -> TokenError {
     match answer.json::<RawError>() {
         Ok(raw) => TokenError::Rejected {
             status,
-            error: error_code(&raw.error),
+            error: error_code(&raw.error).into(),
         },
         Err(_) => TokenError::Server { status },
     }

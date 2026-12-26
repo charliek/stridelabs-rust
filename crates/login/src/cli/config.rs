@@ -2,11 +2,7 @@
 
 use std::time::Duration;
 
-use url::Url;
-
-use crate::discovery::document_url;
-use crate::http::provider_url;
-use crate::text::is_token_text;
+use crate::config::{self, ConfigError};
 
 /// The client's registration as the app knows it. Every value is the
 /// consumer's policy; the crate only checks that each is well formed.
@@ -18,19 +14,6 @@ pub struct ClientConfig {
     resource: Option<String>,
     max_age: Option<Duration>,
     redirect_port: u16,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[non_exhaustive]
-pub enum ConfigError {
-    #[error("issuer {0:?} must be an https URL (or http on this machine), with no query, fragment or user name")]
-    Issuer(String),
-    #[error("a client id is printable ASCII without spaces")]
-    ClientId,
-    #[error("the scope must include openid")]
-    Scope,
-    #[error("a resource is an absolute URI without a fragment (RFC 8707)")]
-    Resource,
 }
 
 impl ClientConfig {
@@ -45,19 +28,9 @@ impl ClientConfig {
         scope: impl Into<String>,
     ) -> Result<Self, ConfigError> {
         let (issuer, client_id, scope) = (issuer.into(), client_id.into(), scope.into());
-        // The document's address, so that an issuer nothing can be fetched
-        // from is refused here.
-        let usable = provider_url(&issuer).is_ok_and(|url| url.query().is_none())
-            && provider_url(&document_url(&issuer)).is_ok();
-        if !usable || !is_token_text(&issuer) {
-            return Err(ConfigError::Issuer(issuer));
-        }
-        if !is_token_text(&client_id) {
-            return Err(ConfigError::ClientId);
-        }
-        if !scope.split(' ').any(|name| name == "openid") || scope.contains(char::is_control) {
-            return Err(ConfigError::Scope);
-        }
+        config::issuer(&issuer)?;
+        config::client_id(&client_id)?;
+        config::scope(&scope)?;
         Ok(Self {
             issuer,
             client_id,
@@ -72,10 +45,7 @@ impl ClientConfig {
     /// provider that doesn't know the parameter.
     pub fn with_resource(mut self, resource: impl Into<String>) -> Result<Self, ConfigError> {
         let resource = resource.into();
-        let absolute = Url::parse(&resource).is_ok_and(|uri| uri.fragment().is_none());
-        if !absolute || !is_token_text(&resource) {
-            return Err(ConfigError::Resource);
-        }
+        config::resource(&resource)?;
         self.resource = Some(resource);
         Ok(self)
     }
