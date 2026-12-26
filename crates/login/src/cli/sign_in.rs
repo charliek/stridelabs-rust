@@ -1,0 +1,318 @@
+//! Signing in with a browser: discovery, PKCE, the authorize URL, the
+//! redirect back (to the loopback listener, or pasted) and the code exchange.
+
+use std::fmt;
+use std::io;
+use std::time::{Duration, Instant};
+
+use url::Url;
+
+use super::clock::unix_now;
+use super::id_token::{self, Account, Asked};
+use super::loopback::{free_port, redirect_uri, ListenerOptions, LoopbackListener};
+use super::opener::BrowserOpener;
+use super::ClientConfig;
+use crate::discovery::{fetch, DiscoveryError, Document, Rule};
+use crate::pkce::challenge;
+use crate::redirect::{Expected, Redirect};
+use crate::text::{error_code, prose};
+use crate::token::{self, TokenError, Tokens};
+use crate::{random_token, Secret};
+
+/// One request's deadline while a person is waiting.
+pub(crate) const DEADLINE: Duration = Duration::from_secs(10);
+
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum SignInError {
+    #[error(transparent)]
+    Discovery(#[from] DiscoveryError),
+    #[error("could not listen on 127.0.0.1: {0}")]
+    Bind(#[source] io::Error),
+    #[error("could not open the browser: {0}")]
+    Opener(#[source] io::Error),
+    #[error(transparent)]
+    Callback(#[from] CallbackError),
+    #[error("the code could not be exchanged: {0}")]
+    Exchange(#[source] TokenError),
+    #[error("the ID token was refused: {0}")]
+    IdToken(&'static str),
+    #[error("the provider issued no refresh token, so the sign-in cannot be kept")]
+    NoRefreshToken,
+}
+
+/// How the browser came back without a code.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum CallbackError {
+    #[error("no sign-in arrived within {} minutes", .0.as_secs() / 60)]
+    Timeout(Duration),
+    /// The person said no.
+    #[error("the sign-in was declined")]
+    Denied,
+    /// Another OAuth error. `description` is the provider's own sentence,
+    /// cleaned for a terminal; whether to repeat it is the app's choice.
+    #[error("the sign-in was not completed: {error}")]
+    Authorization {
+        error: String,
+        /// A [`Secret`] only so that no log line quotes the provider: its
+        /// sentence is for the person.
+        description: Option<Secret>,
+    },
+    #[error("the provider sent the browser back with neither a code nor an error")]
+    MissingCode,
+    /// RFC 9207: another provider answered, or the answer hides which one did.
+    #[error("the answer came from another issuer")]
+    OtherIssuer,
+    /// A pasted text that isn't the address: ask again.
+    #[error("that is not the address the browser was sent to, which starts with {0}")]
+    NotTheAddress(String),
+    /// The address of an earlier sign-in, most likely: ask again.
+    #[error("that address belongs to another sign-in")]
+    OtherSignIn,
+    #[error("listening for the browser: {0}")]
+    Io(#[from] io::Error),
+}
+
+/// A sign-in whose address is made, waiting for the redirect back. Its
+/// `Debug` hides the address, the verifier and the state.
+pub struct PendingSignIn {
+    http: reqwest::Client,
+    config: ClientConfig,
+    document: Document,
+    expected: Expected,
+    redirect_uri: String,
+    verifier: Secret,
+    nonce: Secret,
+    authorize_url: Secret,
+    began: Instant,
+}
+
+impl fmt::Debug for PendingSignIn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingSignIn")
+            .field("issuer", &self.config.issuer())
+            .field("client_id", &self.config.client_id())
+            .field("redirect_uri", &self.redirect_uri)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The code from a pasted address that belongs to this sign-in: only
+/// [`PendingSignIn::read_address`] makes one, so none is exchanged unchecked.
+#[derive(Debug)]
+pub struct PastedCode {
+    code: Secret,
+    /// Whose it is.
+    state: Secret,
+}
+
+/// A completed sign-in, not yet stored. All three ways to sign in end here:
+/// say whose [`Account`] it is, ask, then
+/// [`Session::adopt`](crate::cli::Session::adopt) or
+/// [`Session::discard`](crate::cli::Session::discard) it. One that is simply
+/// dropped lives on at the provider with nobody holding it. It can't be
+/// copied, so that it can't be kept and ended both.
+#[derive(Debug)]
+#[must_use = "a sign-in is kept with `Session::adopt` or ended with `Session::discard`"]
+pub struct SignedIn {
+    pub account: Account,
+    pub(crate) config: ClientConfig,
+    pub(crate) document: Document,
+    pub(crate) access_token: Secret,
+    /// When the tokens were asked for, in Unix seconds: their life starts no
+    /// later than that.
+    pub(crate) asked_at: u64,
+    pub(crate) expires_in: Option<Duration>,
+    pub(crate) refresh_token: Secret,
+}
+
+impl SignedIn {
+    /// For asking the app's own server whether it takes this person, before
+    /// anything is stored or replaced. Once adopted, ask the
+    /// [`Session`](crate::cli::Session) for a token instead.
+    pub fn access_token(&self) -> &Secret {
+        &self.access_token
+    }
+
+    /// From a token answer, once its ID token has been read. `asked` says
+    /// what that must hold.
+    pub(crate) fn from_tokens(
+        tokens: Tokens,
+        document: Document,
+        asked: &Asked<'_>,
+    ) -> Result<Self, SignInError> {
+        let id_token = tokens
+            .id_token
+            .ok_or(SignInError::IdToken("there is none"))?;
+        Ok(Self {
+            account: id_token::account(&id_token, asked).map_err(SignInError::IdToken)?,
+            config: asked.config.clone(),
+            document,
+            access_token: tokens.access_token,
+            asked_at: asked.now,
+            expires_in: tokens.expires_in,
+            refresh_token: tokens.refresh_token.ok_or(SignInError::NoRefreshToken)?,
+        })
+    }
+}
+
+/// Check discovery and make the address to open, for a redirect to
+/// `redirect_uri`. Nothing is opened, and nothing listens there yet.
+async fn begin(
+    http: &reqwest::Client,
+    config: &ClientConfig,
+    redirect_uri: &str,
+) -> Result<PendingSignIn, SignInError> {
+    let document = fetch(http, config.issuer(), DEADLINE).await?;
+    let (state, nonce, verifier) = (random_token(), random_token(), random_token());
+    let mut url = document.authorization(Rule::OnTheIssuersOrigin)?;
+    // Before a person is asked for anything.
+    document.token(Rule::OnTheIssuersOrigin)?;
+    url.query_pairs_mut()
+        .append_pair("response_type", "code")
+        .append_pair("client_id", config.client_id())
+        .append_pair("redirect_uri", redirect_uri)
+        .append_pair("scope", config.scope())
+        .extend_pairs(config.resource().map(|resource| ("resource", resource)))
+        .append_pair("state", state.expose())
+        .append_pair("nonce", nonce.expose())
+        .append_pair("code_challenge", &challenge(&verifier))
+        .append_pair("code_challenge_method", "S256")
+        .extend_pairs(
+            config
+                .max_age()
+                .map(|age| ("max_age", age.as_secs().to_string())),
+        );
+    Ok(PendingSignIn {
+        http: http.clone(),
+        config: config.clone(),
+        expected: Expected {
+            state,
+            issuer: document.issuer.clone(),
+            names_itself: document.authorization_response_iss_parameter_supported,
+        },
+        document,
+        redirect_uri: redirect_uri.to_string(),
+        verifier,
+        nonce,
+        authorize_url: Secret::new(url),
+        began: Instant::now(),
+    })
+}
+
+/// Sign in with a browser on this machine (RFC 8252): listen on a free
+/// loopback port, open the browser, wait for its redirect and exchange the
+/// code.
+pub async fn sign_in(
+    http: &reqwest::Client,
+    config: &ClientConfig,
+    opener: &dyn BrowserOpener,
+    options: &ListenerOptions,
+) -> Result<SignedIn, SignInError> {
+    let listener = LoopbackListener::bind(config.redirect_port()).await;
+    let listener = listener.map_err(SignInError::Bind)?;
+    let pending = begin(http, config, listener.redirect_uri()).await?;
+    opener
+        .open(pending.authorize_url().expose())
+        .map_err(SignInError::Opener)?;
+    let code = listener.wait(&pending.expected, options).await?;
+    pending.finish(code).await
+}
+
+/// Sign in with a browser on another machine. The person opens
+/// [`PendingSignIn::authorize_url`] there; the redirect goes to a loopback
+/// address where nothing listens, and they bring that address back
+/// ([`PendingSignIn::read_address`]).
+pub async fn begin_pasted(
+    http: &reqwest::Client,
+    config: &ClientConfig,
+) -> Result<PendingSignIn, SignInError> {
+    // A port that is free here, so that most likely nothing listens on it over
+    // there either, and the browser fails with the address in view.
+    let port = match config.redirect_port() {
+        0 => free_port().await.map_err(SignInError::Bind)?,
+        chosen => chosen,
+    };
+    begin(http, config, &redirect_uri(port)).await
+}
+
+impl PendingSignIn {
+    /// The address to open in the browser. It carries `state`: never log it.
+    pub fn authorize_url(&self) -> &Secret {
+        &self.authorize_url
+    }
+
+    /// The code in the address the browser was sent to, as a person pastes
+    /// it. A wrong paste spends nothing: on
+    /// [`NotTheAddress`](CallbackError::NotTheAddress) and
+    /// [`OtherSignIn`](CallbackError::OtherSignIn), ask again.
+    pub fn read_address(&self, pasted: &str) -> Result<PastedCode, CallbackError> {
+        let not_it = || CallbackError::NotTheAddress(self.redirect_uri.clone());
+        let mut address = Url::parse(pasted.trim()).map_err(|_| not_it())?;
+        let query = address.query().map(str::to_string).ok_or_else(not_it)?;
+        address.set_query(None);
+        address.set_fragment(None);
+        if address.as_str() != self.redirect_uri {
+            return Err(not_it());
+        }
+        received(&self.expected, &query)
+            .unwrap_or(Err(CallbackError::OtherSignIn))
+            .map(|code| PastedCode {
+                code,
+                state: self.expected.state.clone(),
+            })
+    }
+
+    /// Exchange the code, and read whose account it was for. Run it to the
+    /// end: an exchange dropped half-way can leave a sign-in nobody holds.
+    pub async fn exchange(self, code: PastedCode) -> Result<SignedIn, SignInError> {
+        // One sign-in's code is no business of another's provider.
+        if code.state != self.expected.state {
+            return Err(CallbackError::OtherSignIn.into());
+        }
+        self.finish(code.code).await
+    }
+
+    async fn finish(self, code: Secret) -> Result<SignedIn, SignInError> {
+        let form = [
+            ("grant_type", "authorization_code"),
+            ("code", code.expose()),
+            ("redirect_uri", &self.redirect_uri),
+            ("client_id", self.config.client_id()),
+            ("code_verifier", self.verifier.expose()),
+        ];
+        let endpoint = self.document.token(Rule::OnTheIssuersOrigin)?;
+        let now = unix_now();
+        let request = self.http.post(endpoint.clone());
+        let tokens = token::request(request, &endpoint, &form, DEADLINE)
+            .await
+            .map_err(SignInError::Exchange)?;
+        let asked = Asked {
+            config: &self.config,
+            nonce: Some(&self.nonce),
+            max_age: self.config.max_age().map(|age| (age, self.began.elapsed())),
+            now,
+        };
+        SignedIn::from_tokens(tokens, self.document, &asked)
+    }
+}
+
+/// The code in a redirect's query, or how the sign-in ended without one;
+/// `None` when the redirect is another sign-in's.
+pub(crate) fn received(expected: &Expected, query: &str) -> Option<Result<Secret, CallbackError>> {
+    Some(match expected.read(query) {
+        Redirect::NotOurs => return None,
+        Redirect::OtherIssuer => Err(CallbackError::OtherIssuer),
+        Redirect::Error { error, .. } if error == "access_denied" => Err(CallbackError::Denied),
+        Redirect::Error { error, description } => Err(CallbackError::Authorization {
+            error: error_code(&error),
+            description: description
+                .map(|text| prose(&text))
+                .filter(|text| !text.is_empty())
+                .map(Secret::new),
+        }),
+        Redirect::NoCode => Err(CallbackError::MissingCode),
+        Redirect::Code(code) => Ok(code),
+    })
+}

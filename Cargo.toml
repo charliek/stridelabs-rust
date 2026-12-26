@@ -210,6 +210,14 @@ percent-encoding = "2"
 # linear in a 10 MiB image). Already in every graph through futures-util.
 memchr = "2"
 
+# stridelabs-login: comparing `state` in constant time. Already in every graph
+# with TLS in it.
+subtle = "2"
+# stridelabs-login's login file: `NOFOLLOW` and `NONBLOCK` when it is opened,
+# and whose process this is, without the `unsafe` that `libc` would need. The
+# version tempfile already locks. Each member names the APIs it uses.
+rustix = { version = "1", default-features = false, features = ["std"] }
+
 # Test-only
 wiremock = "0.6"
 

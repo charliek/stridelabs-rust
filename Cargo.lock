@@ -2900,6 +2900,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "stridelabs-login"
+version = "0.14.2"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "rand 0.10.3",
+ "reqwest",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "stridelabs-auth",
+ "subtle",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+]
+
+[[package]]
 name = "stridelabs-mcp"
 version = "0.14.2"
 dependencies = [
