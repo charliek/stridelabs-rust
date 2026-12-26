@@ -156,11 +156,13 @@ and profile, and the client's id. The golden tests in `src/cli/store.rs` hold
 what this section says.
 
 One directory for logins alone, mode `0700`. In it, for each login,
-`<name>.json`, mode `0600`, and `<name>.lock`, which is never replaced or
-deleted. `<name>` is the profile's letters and digits (ASCII), in lower case,
-with `-` for each run of anything else and none at the ends, cut to 80
-characters; then `-`; then the first eight hex digits of the profile's SHA-256.
-`LoginFile::for_client` uses the profile `<issuer> <client id>`.
+`<name>.json` and `<name>.lock`, mode `0600` too. The lock file is never
+replaced or deleted, so set its mode after making it: a strict umask can take
+away the owner's own access, and then no process can open it again. `<name>` is
+the profile's letters and digits (ASCII), in lower case, with `-` for each run
+of anything else and none at the ends, cut to 80 characters; then `-`; then the
+first eight hex digits of the profile's SHA-256. `LoginFile::for_client` uses
+the profile `<issuer> <client id>`.
 
 ```json
 { "version": 1, "profile": "https://app.example",
