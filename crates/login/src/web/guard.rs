@@ -23,7 +23,8 @@ pub fn same_origin(headers: &HeaderMap, app_url: &str) -> bool {
 }
 
 /// A path to land on in this app, or `/` when `path` could lead out of it.
-/// Browsers read `\` as `/`, so `/\host` would.
+/// Browsers read `\` as `/`, so `/\host` would. One this lets through can still
+/// be too long for a cookie: see [`Cookie::set`](super::Cookie::set).
 pub fn local_path(path: &str) -> &str {
     let stays = path.starts_with('/')
         && !path.starts_with("//")

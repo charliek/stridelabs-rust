@@ -55,20 +55,41 @@ pub enum WebError {
     #[error("the provider refused this client: {0}")]
     ClientRefused(String),
     #[error("the code could not be exchanged: {0}")]
-    Exchange(#[source] TokenError),
+    Exchange(TokenError),
     #[error("the client's key could not sign: {0}")]
     ClientKey(String),
-    /// The provider's signing keys could not be had.
+    /// The provider's signing keys could not be had, or not yet the one that
+    /// the ID token names.
     #[error("the ID token could not be checked: {0}")]
-    Keys(#[source] AuthError),
+    Keys(AuthError),
     #[error("the ID token was refused: {0}")]
     IdToken(String),
-    #[error("the userinfo answer was refused: {0}")]
-    Userinfo(String),
+    #[error("userinfo gave no answer to use: {why}")]
+    Userinfo { why: String, transient: bool },
     /// The app's value can't travel in a [`PendingLogin`]: a mistake in the
     /// app.
     #[error("the pending sign-in cannot hold this value: {0}")]
     Data(String),
+}
+
+impl WebError {
+    /// The provider is away, or is not answering for itself: tell the person
+    /// to try again later. With any other error that would not help.
+    pub fn is_transient(&self) -> bool {
+        match self {
+            Self::Discovery(err) => err.is_transient(),
+            Self::Exchange(err) => err.is_transient(),
+            // It doesn't say why: an address that has moved looks the same.
+            Self::Keys(_) => true,
+            Self::Userinfo { transient, .. } => *transient,
+            // What a redirect says in place of a 500 and a 503 (RFC 6749,
+            // 4.1.2.1).
+            Self::Refused(code) => {
+                matches!(code.as_str(), "server_error" | "temporarily_unavailable")
+            }
+            _ => false,
+        }
+    }
 }
 
 /// A sign-in while the browser is at the provider, with a value of the app's
@@ -196,6 +217,8 @@ impl WebSignIn {
     }
 
     /// Where to send the browser, and what to remember until it comes back.
+    /// `data` is a struct of the app's, or `()`: not a string, a number or a
+    /// list by itself (see [`PendingLogin`]).
     /// `login_hint` is the address the person typed, if any.
     pub async fn begin<T: Serialize + DeserializeOwned>(
         &self,
@@ -399,7 +422,7 @@ impl WebSignIn {
     ) -> Result<IdClaims, WebError> {
         let claims = verifier.verify_bearer_claims::<IdClaims>(id_token.expose());
         let claims = claims.await.map_err(|err| match err {
-            AuthError::Jwks(_) => WebError::Keys(err),
+            AuthError::Jwks(_) | AuthError::UnseenKid => WebError::Keys(err),
             refused => WebError::IdToken(refused.to_string()),
         })?;
         let refuse = |why: &str| Err(WebError::IdToken(why.into()));
@@ -435,16 +458,20 @@ impl WebSignIn {
         };
         let request = self.http.get(endpoint.clone());
         let request = request.bearer_auth(tokens.access_token.expose());
-        let refused = |why: String| WebError::Userinfo(why);
+        let failed = |why: String, transient| WebError::Userinfo { why, transient };
         let answer = send(request, &endpoint, DEADLINE).await;
-        let answer = answer.map_err(|err| refused(err.to_string()))?;
+        let answer = answer.map_err(|err| {
+            let transient = !matches!(err, TransportError::Redirected(_));
+            failed(err.to_string(), transient)
+        })?;
         if !answer.is_success() {
-            return Err(refused(format!("HTTP {}", answer.status)));
+            let refused = answer.challenges || answer.status == 401;
+            return Err(failed(format!("HTTP {}", answer.status), !refused));
         }
-        let info: Userinfo = answer.json().map_err(refused)?;
+        let info: Userinfo = answer.json().map_err(|why| failed(why, true))?;
         // OpenID Connect Core, 5.3.2: another person's answer is not used.
         if info.sub != subject {
-            return Err(refused("it is about somebody else".into()));
+            return Err(failed("it is about somebody else".into(), false));
         }
         Ok(Some(info.profile))
     }
@@ -456,8 +483,8 @@ impl<T: Serialize + DeserializeOwned> PendingLogin<T> {
     /// on the way out, at every sign-in, than as "expired" on the way in.
     fn can_come_back(&self) -> Result<(), WebError> {
         let whole = |err: serde_json::Error| WebError::Data(crate::text::json_error(&err));
-        let text = serde_json::to_string(self)
-            .map_err(|_| WebError::Data("it is not an object".into()))?;
+        let text =
+            serde_json::to_string(self).map_err(|_| WebError::Data("it is not a struct".into()))?;
         let back: Self = serde_json::from_str(&text).map_err(whole)?;
         let same = back.state == self.state
             && back.nonce == self.nonce

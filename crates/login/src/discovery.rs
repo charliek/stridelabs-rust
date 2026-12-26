@@ -25,13 +25,14 @@ pub enum DiscoveryError {
 }
 
 impl DiscoveryError {
-    /// Worth trying later: the provider could not be reached or answered 5xx.
+    /// Worth trying again: the provider could not be reached, or what answered
+    /// was no discovery document, as from a proxy while the provider restarts.
+    /// An issuer that is written wrong looks the same.
     pub fn is_transient(&self) -> bool {
         match self {
             Self::Transport(TransportError::Redirected(_)) => false,
-            Self::Transport(_) => true,
-            Self::Status(status) => crate::http::is_passing(*status),
-            _ => false,
+            Self::Transport(_) | Self::Status(_) | Self::Body(_) => true,
+            Self::IssuerMismatch { .. } | Self::Endpoint { .. } | Self::NoS256 => false,
         }
     }
 }

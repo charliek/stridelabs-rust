@@ -26,13 +26,13 @@ pub enum SignInError {
     #[error(transparent)]
     Discovery(#[from] DiscoveryError),
     #[error("could not listen on 127.0.0.1: {0}")]
-    Bind(#[source] io::Error),
+    Bind(io::Error),
     #[error("could not open the browser: {0}")]
-    Opener(#[source] io::Error),
+    Opener(io::Error),
     #[error(transparent)]
     Callback(#[from] CallbackError),
     #[error("the code could not be exchanged: {0}")]
-    Exchange(#[source] TokenError),
+    Exchange(TokenError),
     #[error("the ID token was refused: {0}")]
     IdToken(&'static str),
     #[error("the provider issued no refresh token, so the sign-in cannot be kept")]
@@ -69,7 +69,13 @@ pub enum CallbackError {
     #[error("that address belongs to another sign-in")]
     OtherSignIn,
     #[error("listening for the browser: {0}")]
-    Io(#[from] io::Error),
+    Io(io::Error),
+}
+
+impl From<io::Error> for CallbackError {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err)
+    }
 }
 
 /// A sign-in whose address is made, waiting for the redirect back. Its

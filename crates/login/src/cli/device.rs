@@ -14,7 +14,6 @@ use tokio::time::Instant;
 
 use super::clock::unix_now;
 use super::id_token::Asked;
-use super::session::may_be_lost;
 use super::sign_in::{SignInError, SignedIn};
 use super::ClientConfig;
 use crate::discovery::{fetch, Document, Rule};
@@ -58,7 +57,7 @@ pub enum DeviceError {
     #[error("the code expired before it was used")]
     Expired,
     #[error("the sign-in was not completed: {0}")]
-    Refused(#[source] TokenError),
+    Refused(TokenError),
     #[error(transparent)]
     SignIn(#[from] SignInError),
 }
@@ -235,7 +234,7 @@ fn next(interval: Duration, err: TokenError) -> Result<Duration, DeviceError> {
         Some("access_denied") => Err(DeviceError::Denied),
         Some("expired_token") => Err(DeviceError::Expired),
         // Never sooner than the provider has asked for.
-        None if may_be_lost(&err) => Ok(interval.max((interval * 2).min(BACK_OFF))),
+        None if err.is_transient() => Ok(interval.max((interval * 2).min(BACK_OFF))),
         _ => Err(DeviceError::Refused(err)),
     }
 }
@@ -265,6 +264,7 @@ mod tests {
         for lost in [
             TokenError::Server { status: 503 },
             TokenError::Server { status: 429 },
+            TokenError::Server { status: 404 },
             TransportError::TimedOut("a".into()).into(),
         ] {
             assert_eq!(after(5, lost.clone()), Ok(10));
@@ -284,7 +284,8 @@ mod tests {
         assert!(after(5, rejected("invalid_grant"))
             .unwrap_err()
             .contains("invalid_grant"));
-        assert!(after(5, TokenError::Server { status: 404 }).is_err());
+        let moved = TransportError::Redirected("a".into());
+        assert!(after(5, moved.into()).is_err());
     }
 
     #[test]

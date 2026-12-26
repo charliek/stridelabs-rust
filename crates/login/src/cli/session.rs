@@ -9,8 +9,10 @@
 //!   lock, after reading the file again, and only if it is still due;
 //! - there is room for the new login on the disk before the token is spent,
 //!   and the new login is stored before its access token is handed out;
-//! - a refresh that got no whole answer is repeated once with the same token,
-//!   inside those 30 seconds, and then given up;
+//! - a refresh whose answer was lost or settled nothing
+//!   ([`TokenError::is_transient`](crate::TokenError::is_transient)) is
+//!   repeated once with the same token, inside those 30 seconds, and then
+//!   given up;
 //! - it happens ahead of the expiry, so one that is slow or fails still leaves
 //!   a token that works.
 //!
@@ -26,8 +28,8 @@ use super::sign_in::SignedIn;
 use super::store::{LoginFile, StoreError, StoredLogin};
 use super::ClientConfig;
 use crate::discovery::{fetch, DiscoveryError, Document, Rule};
-use crate::http::{form, send, TransportError, DEADLINE};
-use crate::token::{self, refusal, TokenError, Tokens, LONGEST_LIFE};
+use crate::http::{form, send, DEADLINE};
+use crate::token::{self, refusal, Tokens, LONGEST_LIFE};
 use crate::Secret;
 
 // The refresh's timing. None of it is a setting: the numbers depend on each
@@ -61,20 +63,28 @@ pub enum SessionError {
     /// The sign-in is over, and the login file is gone: sign in again.
     #[error("the sign-in has ended")]
     Ended,
-    /// The provider could not be reached, or could not answer. The login is
-    /// kept: try again later.
+    /// The provider could not be reached, or something that is not it answered
+    /// in its place, as a proxy does while it restarts. The login is kept: try
+    /// again later.
     #[error("could not refresh the sign-in: {0}")]
     Unavailable(String),
     /// The provider is there and something about it, or about this client's
     /// registration, is wrong. The login is kept: trying again won't help
-    /// until that is put right.
-    #[error("could not refresh the sign-in: {0}")]
-    Refused(String),
+    /// until that is put right. Also when the new access token had already
+    /// ended as it came (`expires_in` 0): the login has it all the same.
+    #[error("could not refresh the sign-in: {why}")]
+    Refused {
+        why: String,
+        /// The OAuth error, when that is what the provider answered with.
+        /// `invalid_client` and `unauthorized_client` are about the client's
+        /// registration.
+        oauth_error: Option<String>,
+    },
     /// The provider renewed the sign-in and it could not be stored. The stored
     /// one is spent: a command in the next seconds may still save it,
     /// otherwise sign in again.
     #[error("the sign-in was renewed but could not be stored: {0}")]
-    NotStored(#[source] StoreError),
+    NotStored(StoreError),
     #[error(transparent)]
     Store(#[from] StoreError),
 }
@@ -203,7 +213,7 @@ impl Session {
         let why = match refreshed {
             Err(
                 why @ (SessionError::Unavailable(_)
-                | SessionError::Refused(_)
+                | SessionError::Refused { .. }
                 | SessionError::Store(_)),
             ) => why,
             done => return done,
@@ -257,8 +267,10 @@ impl Session {
         stored.map_err(SessionError::NotStored)?;
         // Stored all the same: the refresh token in it is the good one.
         if !self.will_do(&refreshed, refused, Duration::ZERO) {
-            let why = "the provider's new access token is no better than the last";
-            return Err(SessionError::Refused(why.into()));
+            return Err(SessionError::Refused {
+                why: "the new access token is the refused one, or has already ended".into(),
+                oauth_error: None,
+            });
         }
         Ok(refreshed.access_token)
     }
@@ -272,7 +284,10 @@ impl Session {
             if err.is_transient() {
                 SessionError::Unavailable(err.to_string())
             } else {
-                SessionError::Refused(err.to_string())
+                SessionError::Refused {
+                    why: err.to_string(),
+                    oauth_error: None,
+                }
             }
         })?;
         let form = [
@@ -296,8 +311,11 @@ impl Session {
                 tracing::info!("the provider has ended the sign-in");
                 return Err(SessionError::Ended);
             }
-            if !may_be_lost(&err) {
-                return Err(SessionError::Refused(err.to_string()));
+            if !err.is_transient() {
+                return Err(SessionError::Refused {
+                    why: err.to_string(),
+                    oauth_error: err.oauth_error().map(str::to_owned),
+                });
             }
             if !std::mem::take(&mut again) {
                 return Err(SessionError::Unavailable(err.to_string()));
@@ -417,15 +435,4 @@ impl Session {
 
 fn expiry(asked_at: u64, life: Option<Duration>) -> u64 {
     asked_at + life.unwrap_or(LIFE).as_secs()
-}
-
-/// Whether the answer may have been lost on its way, or the provider can't
-/// give one for now: the two cases where the same token is presented again.
-pub(super) fn may_be_lost(err: &TokenError) -> bool {
-    match err {
-        TokenError::Transport(TransportError::Redirected(_)) => false,
-        TokenError::Transport(_) | TokenError::Malformed(_) => true,
-        TokenError::Server { status } => crate::http::is_passing(*status),
-        TokenError::Rejected { .. } => false,
-    }
 }
