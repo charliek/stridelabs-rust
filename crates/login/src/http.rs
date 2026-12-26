@@ -32,6 +32,10 @@ pub enum TransportError {
 
 pub(crate) struct Answer {
     pub status: u16,
+    /// It has a `WWW-Authenticate` header, as a refusal of an access token does
+    /// (RFC 6750, 3).
+    #[cfg(feature = "web")]
+    pub challenges: bool,
     /// `None` when it is larger than [`BODY_LIMIT`].
     pub body: Option<Vec<u8>>,
 }
@@ -85,18 +89,23 @@ pub(crate) async fn send(
     if response.url() != url || response.status().is_redirection() {
         return Err(TransportError::Redirected(host(url)));
     }
-    let status = response.status().as_u16();
+    let mut answer = Answer {
+        status: response.status().as_u16(),
+        #[cfg(feature = "web")]
+        challenges: response
+            .headers()
+            .contains_key(reqwest::header::WWW_AUTHENTICATE),
+        body: None,
+    };
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(failed)? {
         if body.len() + chunk.len() > BODY_LIMIT {
-            return Ok(Answer { status, body: None });
+            return Ok(answer);
         }
         body.extend_from_slice(&chunk);
     }
-    Ok(Answer {
-        status,
-        body: Some(body),
-    })
+    answer.body = Some(body);
+    Ok(answer)
 }
 
 /// A form that is sent once. `Body::wrap`, not a plain string: reqwest can't

@@ -82,6 +82,11 @@ impl WebError {
             // It doesn't say why: an address that has moved looks the same.
             Self::Keys(_) => true,
             Self::Userinfo { transient, .. } => *transient,
+            // What a redirect says in place of a 500 and a 503 (RFC 6749,
+            // 4.1.2.1).
+            Self::Refused(code) => {
+                matches!(code.as_str(), "server_error" | "temporarily_unavailable")
+            }
             _ => false,
         }
     }
@@ -460,8 +465,7 @@ impl WebSignIn {
             failed(err.to_string(), transient)
         })?;
         if !answer.is_success() {
-            // What the endpoint itself refuses with (RFC 6750, 3.1).
-            let refused = matches!(answer.status, 400 | 401 | 403);
+            let refused = answer.challenges || answer.status == 401;
             return Err(failed(format!("HTTP {}", answer.status), !refused));
         }
         let info: Userinfo = answer.json().map_err(|why| failed(why, true))?;

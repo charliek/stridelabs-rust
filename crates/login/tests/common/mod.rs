@@ -71,7 +71,8 @@ pub struct World {
     pub device: Value,
     /// Added to the redirect back to the client, in place of the same names.
     pub redirect: Vec<(&'static str, Option<String>)>,
-    /// The userinfo endpoint's answer.
+    /// The userinfo endpoint's answer. With a `status`: that and a page, and
+    /// the `challenge`, if it has one.
     pub userinfo: Value,
     /// Who signs in at `/authorize`.
     pub subject: String,
@@ -485,5 +486,14 @@ async fn jwks(State(issuer): State<Issuer>, headers: HeaderMap) -> Response {
 async fn userinfo(State(issuer): State<Issuer>, request: Request) -> Response {
     issuer.log("/userinfo", request.headers(), "");
     let answer = issuer.world().userinfo.clone();
+    if let Some(status) = answer.get("status").and_then(Value::as_u64) {
+        let status = StatusCode::from_u16(status as u16).unwrap();
+        let mut page = (status, "<html>canary</html>").into_response();
+        if let Some(challenge) = answer.get("challenge").and_then(Value::as_str) {
+            let headers = page.headers_mut();
+            headers.insert(header::WWW_AUTHENTICATE, challenge.parse().unwrap());
+        }
+        return page;
+    }
     Json(answer).into_response()
 }

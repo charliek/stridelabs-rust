@@ -379,8 +379,31 @@ async fn an_outage_is_told_from_a_refusal() {
         assert_eq!(failed.is_transient(), later, "{document}: {failed:?}");
     }
 
-    // Signed by a key that the provider may have only just made.
     issuer.world().document = json!({});
+    let challenge = r#"Bearer error="insufficient_scope""#;
+    for (answer, later) in [
+        (json!({ "status": 403 }), true),
+        (json!({ "status": 403, "challenge": challenge }), false),
+        (json!({ "status": 401 }), false),
+    ] {
+        issuer.world().userinfo = answer.clone();
+        let failed = there_and_back(&issuer, &web()).await.unwrap_err();
+        assert!(userinfo(&failed), "{answer}: {failed:?}");
+        assert_eq!(failed.is_transient(), later, "{answer}: {failed:?}");
+    }
+    for (code, later) in [
+        ("temporarily_unavailable", true),
+        ("server_error", true),
+        ("invalid_scope", false),
+    ] {
+        issuer.world().redirect = vec![("error", Some(code.into()))];
+        let failed = there_and_back(&issuer, &web()).await.unwrap_err();
+        assert!(matches!(&failed, WebError::Refused(c) if c == code));
+        assert_eq!(failed.is_transient(), later, "{code}");
+    }
+    issuer.world().redirect.clear();
+
+    // Signed by a key that the provider may have only just made.
     issuer.world().claims = json!({});
     let web = sign_in_at(&issuer);
     there_and_back(&issuer, &web).await.unwrap();
