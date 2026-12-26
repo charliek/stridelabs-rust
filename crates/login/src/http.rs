@@ -80,8 +80,9 @@ pub(crate) async fn send(
         .send()
         .await
         .map_err(failed)?;
-    // A client that follows redirects ended up somewhere else.
-    if response.url() != url {
+    // A client that follows redirects ended up somewhere else; one that does
+    // not has the redirect itself.
+    if response.url() != url || response.status().is_redirection() {
         return Err(TransportError::Redirected(host(url)));
     }
     let status = response.status().as_u16();

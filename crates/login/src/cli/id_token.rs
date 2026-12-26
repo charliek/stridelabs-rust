@@ -8,17 +8,40 @@ use serde::{Deserialize, Serialize};
 
 use super::ClientConfig;
 use crate::audience::Audience;
-use crate::text::prose;
+use crate::text::{prose, shows};
 use crate::Secret;
 
-/// The person, as the provider describes them. Not a credential. The email
-/// and the name are cleaned for a terminal.
+/// The person, as the provider describes them. Not a credential. All of it can
+/// be printed: the email and the name are cleaned for a terminal. The subject
+/// is as the provider wrote it, since it tells people apart, and a sign-in
+/// with one that could drive a terminal is refused.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Account {
     #[serde(rename = "sub")]
     pub subject: String,
     pub email: Option<String>,
     pub name: Option<String>,
+}
+
+impl Account {
+    /// The same person, fit to be printed; or why not. An ID token's words
+    /// come through here, and a login file's: other programs write those too.
+    pub(super) fn checked(self) -> Result<Self, &'static str> {
+        let subject = self.subject;
+        if subject.trim().is_empty() {
+            return Err("it names nobody");
+        }
+        // Any length: Dex makes longer ones than OpenID Connect allows.
+        if !subject.chars().all(|c| shows(&c)) {
+            return Err("its subject is no account's id");
+        }
+        let clean = |text: Option<String>| text.map(|t| prose(&t)).filter(|t| !t.is_empty());
+        Ok(Self {
+            subject,
+            email: clean(self.email),
+            name: clean(self.name),
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -89,15 +112,12 @@ pub(crate) fn account(id_token: &Secret, asked: &Asked<'_>) -> Result<Account, &
             return Err("it does not say that the password was given recently");
         }
     }
-    if claims.sub.trim().is_empty() {
-        return Err("it names nobody");
-    }
-    let clean = |text: Option<String>| text.map(|t| prose(&t)).filter(|t| !t.is_empty());
-    Ok(Account {
+    let account = Account {
         subject: claims.sub,
-        email: clean(claims.email),
-        name: clean(claims.name),
-    })
+        email: claims.email,
+        name: claims.name,
+    };
+    account.checked()
 }
 
 #[cfg(test)]
@@ -141,6 +161,9 @@ mod tests {
         assert_eq!(read(several), Ok(ada));
         let named = read(json!({ "name": "A\u{1b}[2Jda" })).unwrap();
         assert_eq!(named.name.as_deref(), Some("A[2Jda"));
+        let long = "u".repeat(300);
+        let from_dex = read(json!({ "sub": long })).unwrap();
+        assert_eq!(from_dex.subject, long, "as it was sent");
     }
 
     #[test]
@@ -160,6 +183,8 @@ mod tests {
             (json!({ "nonce": null }), "another sign-in"),
             (json!({ "sub": "" }), "nobody"),
             (json!({ "sub": " " }), "nobody"),
+            (json!({ "sub": "u-1\u{1b}[2J" }), "no account's id"),
+            (json!({ "sub": "u-\u{202e}1" }), "no account's id"),
             (json!({ "exp": "soon" }), "cannot be read"),
         ] {
             let error = read(over.clone()).unwrap_err();

@@ -132,7 +132,10 @@ if let Some(out) = session.sign_out().await? {
   on the file, once; the others wait and take its result. A refresh token is
   presented again only when its answer was lost.
 - **Only `invalid_grant` ends a login** (`SessionError::Ended`): the file is
-  deleted and the person signs in again. After any other failure it is kept.
+  deleted and the person signs in again. After any other failure it is kept:
+  `Unavailable` is worth trying again later, also in a long wait, and `Refused`
+  is not. Its `oauth_error` tells a client that is not registered right
+  (`invalid_client`, `unauthorized_client`) from the rest.
 - **Say whose account it is and ask, before `adopt`.** The browser may have
   been signed in as somebody else. `SignedIn::access_token` is there to ask
   the app's own server first whether it takes this person.
@@ -245,6 +248,15 @@ that it names somebody.
 - **What it doesn't decide:** whether this person may use the app. An email is
   the provider's word only when `email_verified` is true; `subject` with the
   issuer is what tells people apart.
+- **What to tell the person.** `WebError::is_transient`: the provider is away,
+  try later. `NotThisSignIn` and `Expired`: start again. `Denied`: they said no.
+  Any other: it failed, and the log says why.
+- **A cookie holds 4096 bytes**, its name and attributes too, and
+  `Cookie::set` refuses more. `local_path` lets through up to 2048 bytes, which
+  can grow past that once written as JSON and base64, a path full of quotes
+  above all. Then begin again with `/` as the path.
+- **Plain http** is for `localhost` and loopback addresses alone. A name under
+  it, such as `app.localhost`, is refused as an issuer.
 - **The client's key.** An assertion names the issuer as its audience. slauth
   wants that; a provider that wants its token address there, as Okta does,
   refuses it, and needs a client secret.
@@ -260,8 +272,8 @@ that it names somebody.
   http, where browsers would refuse them. Keep the sign-in and the session in
   `Cookie::host`: a neighbouring subdomain can plant a `Cookie::at_path` one,
   sealed or not, since a seal doesn't stop the app's own value from being
-  copied. `same_origin` is the check for each
-  request that changes something with the cookie alone.
+  copied. `same_origin` is the check for each request that changes something
+  with the cookie alone.
 
 ## Testing
 

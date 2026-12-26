@@ -162,6 +162,68 @@ async fn an_outage_keeps_the_login() {
     }
 }
 
+/// While it restarts, a proxy answers in its place, with whatever it has.
+#[tokio::test]
+async fn a_proxys_answer_is_an_outage() {
+    let issuer = Issuer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let session = stored(&issuer, dir.path(), OVER).await;
+    let before = issuer.world().grants("refresh_token");
+    for document in [
+        json!({ "status": 404 }),
+        json!({ "status": 403 }),
+        json!({ "status": 200 }),
+        json!({ "issuer": null }),
+    ] {
+        issuer.world().document = document.clone();
+        let away = session.access_token().await;
+        assert!(
+            matches!(away, Err(SessionError::Unavailable(_))),
+            "{document}: {away:?}"
+        );
+    }
+    issuer.world().document = json!({});
+    assert_eq!(issuer.world().grants("refresh_token"), before);
+    for _ in 0..2 {
+        let page = Fault::Answer(404, json!("a page"));
+        issuer.world().faults.push_back(page);
+    }
+    let away = session.access_token().await;
+    assert!(
+        matches!(away, Err(SessionError::Unavailable(_))),
+        "{away:?}"
+    );
+    assert_eq!(issuer.world().grants("refresh_token"), before + 2);
+    session.access_token().await.unwrap();
+}
+
+/// Another process holds the lock for longer than anybody waits for it. The
+/// clock of the wait is wound forward; the token's own stands still.
+#[tokio::test]
+async fn a_token_that_still_works_is_used_when_the_lock_is_not_to_be_had() {
+    let issuer = Issuer::start().await;
+    for left in [DUE, OVER] {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(Moved(Mutex::new(SystemTime::now())));
+        let session = stored(&issuer, dir.path(), left).await.with_clock(clock);
+        let present = on_disk(dir.path(), "access_token");
+        let before = issuer.world().grants("refresh_token");
+        let other = fs::File::open(file(dir.path()).path().with_extension("lock")).unwrap();
+        other.lock().unwrap();
+        tokio::time::pause();
+        let answer = session.access_token().await;
+        tokio::time::resume();
+        match (left, answer) {
+            (DUE, Ok(token)) => assert_eq!(token.expose(), present),
+            (OVER, Err(SessionError::Store(StoreError::Locked(_)))) => {}
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(issuer.world().grants("refresh_token"), before);
+        other.unlock().unwrap();
+        session.access_token().await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn only_invalid_grant_ends_the_login() {
     let issuer = Issuer::start().await;
@@ -175,11 +237,16 @@ async fn only_invalid_grant_ends_the_login() {
     ] {
         let fault = Fault::Answer(400, json!({ "error": error }));
         issuer.world().faults.push_back(fault);
-        let refused = session.access_token().await;
-        assert!(
-            matches!(refused, Err(SessionError::Refused(_))),
-            "{error}: {refused:?}"
-        );
+        let Err(SessionError::Refused { why, oauth_error }) = session.access_token().await else {
+            panic!("{error}");
+        };
+        // The app chooses its words by the code, not by searching the text.
+        let known = if error.contains('\n') {
+            "an unknown error"
+        } else {
+            error
+        };
+        assert_eq!(oauth_error.as_deref(), Some(known), "{why}");
         assert!(file(dir.path()).path().exists(), "{error}");
     }
     let before = issuer.world().grants("refresh_token");
@@ -203,11 +270,12 @@ async fn a_provider_that_turned_wrong_gets_no_token() {
     for document in [
         json!({ "issuer": other.url }),
         json!({ "token_endpoint": elsewhere }),
+        json!({ "redirect": format!("{}/discovery", other.url) }),
     ] {
         issuer.world().document = document;
         let refused = session.access_token().await;
         assert!(
-            matches!(refused, Err(SessionError::Refused(_))),
+            matches!(refused, Err(SessionError::Refused { .. })),
             "{refused:?}"
         );
     }
@@ -215,7 +283,7 @@ async fn a_provider_that_turned_wrong_gets_no_token() {
     issuer.world().faults.push_back(Fault::Redirect(elsewhere));
     let refused = session.access_token().await;
     assert!(
-        matches!(refused, Err(SessionError::Refused(_))),
+        matches!(refused, Err(SessionError::Refused { .. })),
         "{refused:?}"
     );
     assert_eq!(other.world().count("/token"), 0);
@@ -249,7 +317,10 @@ async fn a_refused_token_is_never_handed_back() {
     ] {
         issuer.world().tokens = tokens;
         let same = session.access_token_after_refusal(&next).await;
-        assert!(matches!(same, Err(SessionError::Refused(_))), "{same:?}");
+        assert!(
+            matches!(same, Err(SessionError::Refused { .. })),
+            "{same:?}"
+        );
         let kept = on_disk(dir.path(), "refresh_token");
         assert!(issuer.world().is_alive(&kept), "the login is kept");
     }

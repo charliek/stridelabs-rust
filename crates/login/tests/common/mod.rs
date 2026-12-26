@@ -60,7 +60,8 @@ struct Device {
 
 #[derive(Default)]
 pub struct World {
-    /// Laid over the discovery document; `null` takes a member away.
+    /// Laid over the discovery document; `null` takes a member away. With a
+    /// `status`, a proxy answers in its place: that, and a page.
     pub document: Value,
     /// Laid over the claims of each ID token.
     pub claims: Value,
@@ -260,6 +261,10 @@ async fn document(State(issuer): State<Issuer>, headers: HeaderMap) -> Response 
         "authorization_response_iss_parameter_supported": true,
     });
     lay_over(&mut document, &issuer.world().document);
+    if let Some(status) = document.get("status").and_then(Value::as_u64) {
+        let status = StatusCode::from_u16(status as u16).unwrap();
+        return (status, "<html>canary</html>").into_response();
+    }
     if let Some(elsewhere) = document.get("redirect").and_then(Value::as_str) {
         let to = [(header::LOCATION, elsewhere.to_owned())];
         return (StatusCode::FOUND, to).into_response();

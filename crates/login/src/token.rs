@@ -51,6 +51,16 @@ impl TokenError {
             _ => None,
         }
     }
+
+    /// Worth trying again: the answer may have been lost, or it is not the
+    /// token endpoint's, which refuses with an OAuth error. A proxy answers in
+    /// its place while it restarts, with a 404 or a page as well as a 5xx.
+    pub fn is_transient(&self) -> bool {
+        match self {
+            Self::Transport(TransportError::Redirected(_)) | Self::Rejected { .. } => false,
+            Self::Transport(_) | Self::Malformed(_) | Self::Server { .. } => true,
+        }
+    }
 }
 
 #[derive(Deserialize)]

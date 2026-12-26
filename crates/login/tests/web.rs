@@ -340,7 +340,57 @@ async fn an_email_can_come_from_userinfo() {
 
     issuer.world().userinfo = json!({ "sub": "u-bob", "email": "bob@example.test" });
     let other = there_and_back(&issuer, &web).await;
-    assert!(matches!(other, Err(WebError::Userinfo(_))));
+    let other = other.unwrap_err();
+    assert!(matches!(other, WebError::Userinfo { .. }) && !other.is_transient());
+}
+
+/// What to tell the person: later, or that it won't work.
+#[tokio::test]
+async fn an_outage_is_told_from_a_refusal() {
+    let issuer = Issuer::start().await;
+    issuer.world().claims = json!({ "email": null });
+    let web = || WebSignIn::new(web_client(&issuer).with_userinfo(), client());
+    let nowhere = format!("{}/nowhere", issuer.url);
+    let elsewhere = "https://other.example";
+    let page = || Some(Fault::Answer(404, json!("a page")));
+    let refusal = || Some(Fault::Answer(400, json!({ "error": "invalid_grant" })));
+    type Is = fn(&WebError) -> bool;
+    let discovery: Is = |e| matches!(e, WebError::Discovery(_));
+    let exchange: Is = |e| matches!(e, WebError::Exchange(_));
+    let keys: Is = |e| matches!(e, WebError::Keys(_));
+    let userinfo: Is = |e| matches!(e, WebError::Userinfo { .. });
+    for (document, fault, is_it, later) in [
+        (json!({ "status": 404 }), None, discovery, true),
+        (json!({ "issuer": elsewhere }), None, discovery, false),
+        (json!({}), page(), exchange, true),
+        (json!({}), refusal(), exchange, false),
+        (json!({ "jwks_uri": nowhere }), None, keys, true),
+        (
+            json!({ "userinfo_endpoint": nowhere }),
+            None,
+            userinfo,
+            true,
+        ),
+    ] {
+        issuer.world().document = document.clone();
+        issuer.world().faults.extend(fault);
+        let failed = there_and_back(&issuer, &web()).await.unwrap_err();
+        assert!(is_it(&failed), "{document}: {failed:?}");
+        assert_eq!(failed.is_transient(), later, "{document}: {failed:?}");
+    }
+
+    // Signed by a key that the provider may have only just made.
+    issuer.world().document = json!({});
+    issuer.world().claims = json!({});
+    let web = sign_in_at(&issuer);
+    there_and_back(&issuer, &web).await.unwrap();
+    let mut claims = json!({ "iss": issuer.url, "aud": CLIENT, "sub": "u-1" });
+    claims["iat"] = json!(unix_now());
+    claims["exp"] = json!(unix_now() + 60);
+    let id_token = TestKey::secondary().mint_with_kid("made-just-now", &claims);
+    issuer.world().tokens = json!({ "id_token": id_token });
+    let failed = there_and_back(&issuer, &web).await.unwrap_err();
+    assert!(keys(&failed) && failed.is_transient(), "{failed:?}");
 }
 
 #[tokio::test]

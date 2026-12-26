@@ -7,10 +7,12 @@ const MAX_PROSE: usize = 200;
 /// control character (an escape sequence starts with one), none that changes
 /// the direction of the text around it, and not too long.
 pub(crate) fn prose(raw: &str) -> String {
-    raw.chars()
-        .filter(|c| !c.is_control() && !reorders(*c))
-        .take(MAX_PROSE)
-        .collect()
+    raw.chars().filter(shows).take(MAX_PROSE).collect()
+}
+
+/// Whether it is one that a terminal only prints.
+pub(crate) fn shows(c: &char) -> bool {
+    !c.is_control() && !reorders(*c)
 }
 
 /// Bidirectional marks, embeddings, overrides and isolates, and the invisible

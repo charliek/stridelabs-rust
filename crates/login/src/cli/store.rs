@@ -66,12 +66,8 @@ const POLL: Duration = Duration::from_millis(20);
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum StoreError {
-    #[error("{}: {source}", path.display())]
-    Io {
-        path: PathBuf,
-        #[source]
-        source: io::Error,
-    },
+    #[error("{}: {error}", path.display())]
+    Io { path: PathBuf, error: io::Error },
     /// The file is there and is not to be trusted, or can't be read as a
     /// login. Signing in again replaces it.
     #[error("{} {why}", path.display())]
@@ -128,10 +124,10 @@ impl LoginFile {
         }
     }
 
-    fn io(&self, source: io::Error) -> StoreError {
+    fn io(&self, error: io::Error) -> StoreError {
         StoreError::Io {
             path: self.path.clone(),
-            source,
+            error,
         }
     }
 
@@ -201,7 +197,10 @@ impl LoginFile {
         Ok(StoredLogin {
             // Without the error's own text, which quotes the setting.
             config: config.map_err(|_| not_a_login("its client is not one".into()))?,
-            account: stored.account,
+            account: stored
+                .account
+                .checked()
+                .map_err(|why| not_a_login(why.into()))?,
             access_token: Secret::new(stored.access_token),
             expires_at: stored.expires_at,
             refresh_token: Secret::new(stored.refresh_token),
@@ -214,9 +213,9 @@ impl LoginFile {
     pub(crate) async fn lock(&self, timeout: Duration) -> Result<LockedLogin<'_>, StoreError> {
         make_private(self.dir())?;
         let path = self.path.with_extension("lock");
-        let failed = |source| StoreError::Io {
+        let failed = |error| StoreError::Io {
             path: path.clone(),
-            source,
+            error,
         };
         let lock = open_options()
             .read(true)
@@ -404,9 +403,9 @@ fn is_ours(found: &Metadata) -> bool {
 /// logins alone, so one that others can enter is tightened, not refused. One
 /// that belongs to somebody else is: its owner could swap the files in it.
 fn make_private(dir: &Path) -> Result<(), StoreError> {
-    let failed = |source| StoreError::Io {
+    let failed = |error| StoreError::Io {
         path: dir.to_path_buf(),
-        source,
+        error,
     };
     let made = DirBuilder::new().recursive(true).mode(0o700).create(dir);
     made.map_err(failed)?;
@@ -641,6 +640,7 @@ mod tests {
             ("rt-canary", "rt-canary\\n", "a token is damaged"),
             ("1766700000", "18446744073709551615", "not a time"),
             ("1766700000", r#""rt-canary""#, "unexpected shape"),
+            ("u-1", r"u-\u001b1", "no account's id"),
             ("}", "", "is not a login"),
         ] {
             assert!(good.contains(from), "{from}");
@@ -649,6 +649,10 @@ mod tests {
             assert!(error.contains(why), "{to}: {error}");
             assert!(!error.contains("canary"), "{error}");
         }
+        // Another program may not have cleaned what is only for reading.
+        fs::write(file.path(), good.replace("Ada", r"A\u001b[2Jda")).unwrap();
+        let read = file.read().unwrap().unwrap();
+        assert_eq!(read.account.name.as_deref(), Some("A[2Jda"));
     }
 
     #[tokio::test]
