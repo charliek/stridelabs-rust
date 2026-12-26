@@ -52,10 +52,10 @@ let (address, pending) = WebSignIn::new(client, http).begin((), None).await?;
 # let _ = (address, pending); Ok(()) }
 ```
 
-Both are shown whole [below](#a-command-line-feature-cli). It works with any
-OpenID Connect provider and is built against slauth. It holds no policy: which
-provider, which client, which API, which directory, and what to say to the
-person are the app's.
+Both are shown whole [below](#a-command-line-feature-cli). It uses OpenID
+Connect and is built against slauth. It holds no policy: which provider, which
+client, which API, which directory, and what to say to the person are the
+app's.
 
 | Feature | For | Adds |
 |---|---|---|
