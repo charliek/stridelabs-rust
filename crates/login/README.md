@@ -1,13 +1,61 @@
 # stridelabs-login
 
-Signing in with OpenID Connect, for StrideLabs apps: a **command line** that a
-person signs in once and that many short-lived processes then share, and an
-**app's own server** that signs browsers in.
+Signs people in, with OpenID Connect. It has two halves, for two kinds of
+program, and a program turns on the one it is:
 
-It is a client of any OpenID Connect provider, built against slauth. It holds
-no policy: which provider, which client, which API, which directory, and what
-to say to the person are the app's. Checking a bearer token on a request is
-not here but in `stridelabs-auth`.
+- **A command line uses the feature `cli`**: it signs a person in once, through
+  a browser or a short code, and keeps that login for every later command.
+- **An app's server uses the feature `web`**: it signs people in to its web
+  pages, and writes the cookies for that.
+
+It is **not** for:
+
+- **An API that checks the token on a request.** That is `stridelabs-auth`. An
+  app with a server and a command line uses both: the command line gets its
+  token here, and the server checks it there.
+- **Mobile apps.** They use the Flutter package.
+- **Desktop apps, yet.** They need the system's keyring, which this has no
+  store for.
+
+A command line, to sign somebody in and in every command after that:
+
+```rust,no_run
+# use stridelabs_login::cli::ClientConfig;
+# async fn example(http: reqwest::Client, config: ClientConfig, session: stridelabs_login::cli::Session,
+# yes: fn(&str) -> bool) -> Result<(), Box<dyn std::error::Error>> {
+use stridelabs_login::cli::{sign_in, ListenerOptions, Pages, Replaced, SystemOpener};
+
+// `app login`: opens the browser, asks whether this is the right account
+// (the browser may have been somebody else's), and keeps the login
+let options = ListenerOptions::new(Pages::new("App"));
+let signed_in = sign_in(&http, &config, &SystemOpener, &options).await?;
+if !yes(&signed_in.account.subject) {
+    session.discard(signed_in).await?;
+    return Ok(());
+}
+session.adopt(signed_in, Replaced::Revoke).await?;
+
+// any later command: refreshed first when it is about to end
+let token = session.access_token().await?;
+# let _ = token; Ok(()) }
+```
+
+A server, to send a browser to the sign-in page:
+
+```rust,no_run
+# async fn example(http: reqwest::Client) -> Result<(), Box<dyn std::error::Error>> {
+use stridelabs_login::web::{WebClient, WebSignIn};
+
+let back = "https://app.example/auth/callback";
+let client = WebClient::new("https://auth.example", "app-web", back, "openid email")?;
+let (address, pending) = WebSignIn::new(client, http).begin((), None).await?;
+# let _ = (address, pending); Ok(()) }
+```
+
+Both are shown whole [below](#a-command-line-feature-cli). It works with any
+OpenID Connect provider and is built against slauth. It holds no policy: which
+provider, which client, which API, which directory, and what to say to the
+person are the app's.
 
 | Feature | For | Adds |
 |---|---|---|
@@ -23,7 +71,7 @@ No release has this crate yet, so pin the merged commit:
 
 ```toml
 [dependencies]
-stridelabs-login = { git = "https://github.com/charliek/stridelabs-rust.git", rev = "<commit>", features = ["cli"] }
+stridelabs-login = { git = "https://github.com/charliek/stridelabs-rust.git", rev = "<commit>", features = ["cli"] } # a server: ["web"]
 ```
 
 Pin every `stridelabs-*` crate of an app to the same commit. See the workspace
@@ -35,7 +83,7 @@ authorization headers. A redirected answer is refused and a form is never sent
 twice whatever its policy is, but only that setting keeps a request from
 leaving for the other address at all.
 
-## A command line
+## A command line (feature `cli`)
 
 ```rust,no_run
 use stridelabs_login::cli::{
@@ -146,7 +194,7 @@ delete it. Leave another name's alone: its own lock may be held.
 **Nothing in it is encrypted.** The modes keep other users out; a program that
 runs as the same user can read it, as it can a browser's cookies.
 
-## An app's server
+## An app's server (feature `web`)
 
 ```rust,no_run
 use stridelabs_login::web::{

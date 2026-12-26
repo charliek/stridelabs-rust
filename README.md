@@ -30,6 +30,16 @@ API and feature topology.
 | `stridelabs-voice` | Implemented | The voice core apps share, provider-neutral: the client protocol (revision 1, `PROTOCOL.md`, with its golden fixture), the speech-to-text and text-to-speech provider traits, the UTC windows, a text-to-speech character budget and a speech-to-text audio budget with a fenced lease on Redis scripts shared byte for byte, the checked `Voice` and its refusals; behind `axum` the speech-to-text relay with its admission and the text-to-speech flow; the Muse and Inworld adapters behind features of their own (the app's connector and client; no crypto provider, no client built here) | tapper's and lumen's `voice/` (`tapper-rs/src/voice/` at `82be95f`), lumen plan 003 |
 | `stridelabs-login` | Implemented | Signing in with OpenID Connect. Feature `cli`, for command lines: a browser here (loopback, RFC 8252), one elsewhere (paste, or the device grant, RFC 8628), and one login file that many short-lived processes share, refreshed once under a lock. Feature `web`, for an app's server: the code exchange (public, client secret or `private_key_jwt`), the ID token's checks, sealed cookies | falconer's copy of cadence's `slauth-login`; falconer's and parcel's web sign-in |
 
+`stridelabs-login` signs people in, and has two halves:
+
+- **A command line uses its feature `cli`**: it signs a person in once, through
+  a browser or a short code, and keeps that login for every later command.
+- **An app's server uses its feature `web`**: it signs people in to its web
+  pages, and writes the cookies for that.
+
+It doesn't check the token on an API's request (that is `stridelabs-auth`), and
+it is not for mobile apps (the Flutter package) or, yet, desktop apps.
+
 See [§ Feature topology](#feature-topology-all-thirteen-crates) below for what
 each crate turns on by default versus behind a feature flag.
 
