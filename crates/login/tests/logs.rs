@@ -1,0 +1,64 @@
+//! What the crate logs. Alone in its file, and so in its process: `tracing`
+//! remembers for every thread whether a line is wanted, and the other tests
+//! want none.
+
+#[path = "common/cli.rs"]
+mod cli;
+mod common;
+
+use std::sync::{Arc, Mutex};
+
+use cli::{signed_in, stored};
+use common::{Fault, Issuer};
+use serde_json::json;
+use stridelabs_login::cli::Replaced;
+
+/// Everything this crate logs, over a login's whole life and its accidents.
+#[tokio::test]
+async fn nothing_it_logs_holds_a_token() {
+    #[derive(Clone, Default)]
+    struct Lines(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Lines {
+        fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend(line);
+            Ok(line.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let lines = Lines::default();
+    let writer = lines.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let issuer = Issuer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let session = stored(&issuer, dir.path(), 30).await;
+    let refusal = json!({ "error": "invalid_scope", "error_description": "rt-canary-1" });
+    issuer.world().faults.push_back(Fault::Answer(400, refusal));
+    session.access_token().await.unwrap();
+    let elsewhere = json!({ "revocation_endpoint": "https://evil.example/r" });
+    issuer.world().document = elsewhere;
+    let next = signed_in(&issuer).await;
+    session.adopt(next, Replaced::Revoke).await.unwrap();
+    issuer.world().document = json!({});
+    let refused = session.access_token().await.unwrap();
+    let ended = Fault::Answer(400, json!({ "error": "invalid_grant" }));
+    issuer.world().faults.push_back(ended);
+    assert!(session.access_token_after_refusal(&refused).await.is_err());
+
+    let lines = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+    let ours: Vec<&str> = lines
+        .lines()
+        .filter(|line| line.contains("stridelabs_login"))
+        .collect();
+    assert_eq!(ours.len(), 3, "one for each accident: {ours:#?}");
+    assert!(
+        ours.iter().all(|line| !line.contains("canary")),
+        "{ours:#?}"
+    );
+}

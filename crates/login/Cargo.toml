@@ -1,0 +1,86 @@
+[package]
+name = "stridelabs-login"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "OpenID Connect sign-in for StrideLabs command lines (loopback, paste, device grant, one login shared by many processes) and app servers (code exchange, ID token checks, cookies)"
+publish = false
+
+[features]
+default = []
+# A command line: the three ways to sign in, and the login file that many
+# processes share. Unix only. No server crate and no JWT library: a
+# command-line binary compiles none of them (CI's guard).
+cli = ["_flow", "dep:rustix", "dep:tracing"]
+# An app's own server: the code exchange, the ID token's checks (through
+# stridelabs-auth's `Verifier`), and cookies. aws-lc-rs signs the cookies: the
+# crypto backend stridelabs-auth already brings, so no crate joins the graph.
+web = ["_flow", "dep:aws-lc-rs", "dep:http", "dep:stridelabs-auth"]
+# What the two share. Not one to turn on by itself.
+_flow = ["dep:reqwest", "dep:serde", "dep:serde_json", "dep:sha2", "dep:thiserror", "dep:tokio", "dep:url"]
+
+[lints]
+workspace = true
+
+[dependencies]
+base64 = { workspace = true }
+rand = { workspace = true }
+subtle = { workspace = true }
+
+# --- feature-gated ---------------------------------------------------------
+# No features: a form is encoded by `url`, and a body is read chunk by chunk.
+# No TLS feature above all: the client, and so its TLS, is the consumer's
+# (the workspace manifest says why).
+reqwest = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
+# Named here rather than taken from the workspace, whose pin is `full`: a
+# command line should not compile process, signal and the rest for this.
+tokio = { version = "1", default-features = false, features = ["io-util", "macros", "net", "rt", "sync", "time"], optional = true }
+rustix = { workspace = true, features = ["fs", "process"], optional = true }
+stridelabs-auth = { workspace = true, features = ["client-assertion"], optional = true }
+http = { workspace = true, optional = true }
+aws-lc-rs = { workspace = true, optional = true }
+
+[dev-dependencies]
+# The fake issuer (tests/common) is an axum app on a loopback port.
+axum = { workspace = true }
+stridelabs-auth = { workspace = true, features = ["client-assertion", "test-support"] }
+tempfile = "3"
+tokio = { workspace = true, features = ["test-util"] }
+tracing-subscriber = { workspace = true }
+
+[[test]]
+name = "sign_in"
+required-features = ["cli"]
+
+[[test]]
+name = "session"
+required-features = ["cli"]
+
+[[test]]
+name = "processes"
+required-features = ["cli"]
+
+[[test]]
+name = "device"
+required-features = ["cli"]
+
+[[test]]
+name = "logs"
+required-features = ["cli"]
+
+[[test]]
+name = "web"
+required-features = ["web"]
+
+[[test]]
+name = "live_issuer"
+required-features = ["cli", "web"]

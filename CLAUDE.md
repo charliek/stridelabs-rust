@@ -129,11 +129,11 @@ will not silently skip.
 
 ## Crate map
 
-All twelve crates are implemented: `stridelabs-config`,
+All thirteen crates are implemented: `stridelabs-config`,
 `stridelabs-observability`, `stridelabs-http`, `stridelabs-auth`,
 `stridelabs-testing`, `stridelabs-mcp`, `stridelabs-redis`,
 `stridelabs-gcp`, `stridelabs-inworld`, `stridelabs-postgres`,
-`stridelabs-perplexity` and `stridelabs-voice`.
+`stridelabs-perplexity`, `stridelabs-voice` and `stridelabs-login`.
 
 | Crate | Status | Contents |
 |---|---|---|
@@ -149,6 +149,7 @@ All twelve crates are implemented: `stridelabs-config`,
 | `stridelabs-postgres` | Implemented | Postgres connection hygiene on sqlx (no TLS feature of its own; the consumer picks): `connect_options` with a query-parameter allow-list, `search_path`/NUL refusals and no password file, refusals that never print a value; `error_summary` (SQLSTATE + fixed description); `lazy_pool`; Neon pooler detection; `LOG_CAPS` for sqlx's targets that log raw errors, URL values or server notices; a begin guard (feature `guard`: `GuardedPool`, a bounded, cancel-safe `BEGIN` with `SET LOCAL` bounds (`TxBounds`) and a per-pool release probe while a `BEGIN` given up on may still be answered; `test-support` adds its hidden test seams) |
 | `stridelabs-perplexity` | Implemented | A policy-free Perplexity Agent API web-search client on the consumer's `reqwest::Client`: one bounded search (whole-exchange timeout, streamed response cap with a `Content-Length` pre-check, input bound), only a `completed` response an answer, errors classified as unavailable/rejected/incomplete/malformed and safe to log, a faithful `SearchAnswer` (assistant text, every result with its citation id, usage; `SearchAnswer::from_json` for a body already in hand) and an optional `sources` display helper; no features, no TLS |
 | `stridelabs-voice` | Implemented | The provider-neutral voice core: the client protocol (revision 1, `PROTOCOL.md` + a golden fixture), the speech-to-text and text-to-speech provider traits, the UTC windows, the text-to-speech character budget and the speech-to-text audio budget with a fenced lease (Redis scripts, byte for byte tapper's extraction base), `Voice` and its `VoiceRefusal`s; behind `axum` the relay, the stream's admission and `Voice::speak`; the `muse` and `inworld` adapters behind features (the app injects the `Connector` and the `InworldClient`: no client and no crypto provider built here, guarded in CI); `test-support` scripted adapters and mock providers, `openapi` schemas |
+| `stridelabs-login` | Implemented | Signing in with OpenID Connect. Feature `cli`, for command lines: a browser here (loopback, RFC 8252), one elsewhere (paste, or the device grant, RFC 8628), and one login file that many short-lived processes share, refreshed once under a lock. Feature `web`, for an app's server: the code exchange (public, client secret or `private_key_jwt`), the ID token's checks, sealed cookies (`Cookie`, `CookieKey`). Policy-free, on the consumer's `reqwest::Client`; the login file's format is shared with programs in other languages (golden tests) |
 
 Each crate documents its own **feature topology** in its README — most are
 `default = []` so a consumer's dependency graph stays as lean as it wants.

@@ -4,12 +4,12 @@ Shared Rust crates for StrideLabs services — the Rust twin of
 [stridelabs-python](https://github.com/charliek/stridelabs-python). Common
 patterns and practices live here once, so services stay consistent.
 
-**Status: all twelve crates implemented.** The workspace scaffold (Cargo
+**Status: all thirteen crates implemented.** The workspace scaffold (Cargo
 workspace, CI, toolchain pins) and `stridelabs-config`,
 `stridelabs-observability`, `stridelabs-http`, `stridelabs-auth`,
 `stridelabs-testing`, `stridelabs-mcp`, `stridelabs-redis`,
 `stridelabs-gcp`, `stridelabs-inworld`, `stridelabs-postgres`,
-`stridelabs-perplexity` and `stridelabs-voice` are all in place. See each crate's own README for its full
+`stridelabs-perplexity`, `stridelabs-voice` and `stridelabs-login` are all in place. See each crate's own README for its full
 API and feature topology.
 
 ## Crates
@@ -28,8 +28,19 @@ API and feature topology.
 | `stridelabs-postgres` | Implemented | Postgres connection hygiene on sqlx: a `DATABASE_URL` allow-list whose refusals never print a value (no `search_path`, no NUL byte, no password file), value-free `sqlx::Error` summaries, a lazy pool, Neon pooler detection, the sqlx log targets to cap; a begin guard (feature `guard`: a bounded, cancel-safe `BEGIN` with `SET LOCAL` bounds, and a per-pool release probe); no TLS stack of its own | tapper's `db.rs` (hardened from lumen-rs's), checked against slaudio's `parse_connect_options`; the guard from lumen-rs's `db.rs` (plan 003) |
 | `stridelabs-perplexity` | Implemented | A policy-free Perplexity Agent API web-search client on the consumer's `reqwest::Client`: one bounded, classified, log-safe search (whole-exchange timeout, streamed response cap, input bound), a faithful answer (text, every search result with its citation id, status, usage) and an optional display helper (`sources`) | lumen's Sonar `web_search` (Sonar's chat completions were retired 2026-09-27), to lumen plan 002 W4b-1 |
 | `stridelabs-voice` | Implemented | The voice core apps share, provider-neutral: the client protocol (revision 1, `PROTOCOL.md`, with its golden fixture), the speech-to-text and text-to-speech provider traits, the UTC windows, a text-to-speech character budget and a speech-to-text audio budget with a fenced lease on Redis scripts shared byte for byte, the checked `Voice` and its refusals; behind `axum` the speech-to-text relay with its admission and the text-to-speech flow; the Muse and Inworld adapters behind features of their own (the app's connector and client; no crypto provider, no client built here) | tapper's and lumen's `voice/` (`tapper-rs/src/voice/` at `82be95f`), lumen plan 003 |
+| `stridelabs-login` | Implemented | Signing in with OpenID Connect. Feature `cli`, for command lines: a browser here (loopback, RFC 8252), one elsewhere (paste, or the device grant, RFC 8628), and one login file that many short-lived processes share, refreshed once under a lock. Feature `web`, for an app's server: the code exchange (public, client secret or `private_key_jwt`), the ID token's checks, sealed cookies | falconer's copy of cadence's `slauth-login`; falconer's and parcel's web sign-in |
 
-See [§ Feature topology](#feature-topology-all-twelve-crates) below for what
+`stridelabs-login` signs people in, and has two halves:
+
+- **A command line uses its feature `cli`**: it signs a person in once, through
+  a browser or a short code, and keeps that login for every later command.
+- **An app's server uses its feature `web`**: it signs people in to its web
+  pages, and writes the cookies for that.
+
+It doesn't check the token on an API's request (that is `stridelabs-auth`), and
+it is not for mobile apps (the Flutter package) or, yet, desktop apps.
+
+See [§ Feature topology](#feature-topology-all-thirteen-crates) below for what
 each crate turns on by default versus behind a feature flag.
 
 ## Conventions
@@ -81,7 +92,7 @@ stridelabs-config = { git = "https://github.com/charliek/stridelabs-rust.git", r
 released and tagged, bump the consumer back to `tag = "vX.Y.Z"` so its
 manifest reads the same way for everyone, forever. Every crate is versioned
 in lockstep (one `[workspace.package].version` for the whole workspace), so a
-consumer pins **one** tag/rev for however many of the twelve crates it uses.
+consumer pins **one** tag/rev for however many of the thirteen crates it uses.
 
 ### MSRV policy
 
@@ -125,6 +136,7 @@ stridelabs-inworld = { path = "../stridelabs-rust/crates/inworld" }
 stridelabs-postgres = { path = "../stridelabs-rust/crates/postgres" }
 stridelabs-perplexity = { path = "../stridelabs-rust/crates/perplexity" }
 stridelabs-voice = { path = "../stridelabs-rust/crates/voice" }
+stridelabs-login = { path = "../stridelabs-rust/crates/login" }
 ```
 
 `[patch]` keys the whole *source* (the git URL), not one crate — list every
@@ -133,7 +145,7 @@ or transitively (e.g. `stridelabs-auth`'s `http` feature depends on
 `stridelabs-http`, so the consumer's `[patch]` block needs both if it uses
 that feature). A patch entry for a crate the consumer doesn't depend on is
 harmless — Cargo only applies the ones that match a real dependency — so
-listing all twelve up front, as above, is the simplest thing that stays correct
+listing all thirteen up front, as above, is the simplest thing that stays correct
 as a consumer's dependency set grows. The `[patch]` key must match the
 `https://…` source URL the consumer's `[dependencies]` actually used.
 
@@ -167,7 +179,7 @@ example in this library's CLAUDE.md, so don't move the library's Postgres there)
 (`localhost:4447`); `DOWNSTREAM_PARCEL_DATABASE_URL` points it elsewhere. tapper's run names its
 fake-gcs-server through `TAPPER_RS_TEST_GCS_EMULATOR_URL` (default `http://127.0.0.1:4443`).
 
-### Feature topology (all twelve crates)
+### Feature topology (all thirteen crates)
 
 Every crate that defines optional features defaults to `default = []` — a
 consumer opts into the heavier parts of its dependency graph (a TLS stack, a
@@ -220,6 +232,8 @@ on what.
 | `stridelabs-voice` | `openapi` | off | `utoipa::ToSchema` on `LimitScope` and `VoiceLimitBody`, via `utoipa` |
 | `stridelabs-voice` | `test-support` | off | the scripted adapters (`testing`), the test seams, and with `axum` and an adapter that adapter's mock provider server — `[dev-dependencies]` only |
 | `stridelabs-voice` | `live-tests` | off | **not for consumers**: compiles the crate's real-Redis suites (with `test-support` and `axum`) |
+| `stridelabs-login` | `cli` | off | signing a command line in and the shared login file (`cli`), via `reqwest` (no features), `tokio`, `url` and `rustix`; Unix only; no TLS, no JWT library, no server crate |
+| `stridelabs-login` | `web` | off | signing browsers in on an app's server (`web`), via `reqwest` (no features), `stridelabs-auth` (`client-assertion`) and `aws-lc-rs`; no TLS |
 
 `stridelabs-testing`'s `oneshot`, `wiremock` and `local` modules have no
 feature gate of their own — all are cheap and every consumer of the crate
@@ -232,8 +246,8 @@ TLS (`stridelabs-mcp`'s `image-fetch` reaches it through `ssrf`);
 the provider. `stridelabs-redis` turns on redis-rs's `tokio-rustls-comp` for
 `rediss://`, so `stridelabs-mcp`'s `redis` brings rustls too, with no crypto
 provider of its own (see below). `stridelabs-auth`, `stridelabs-gcp`,
-`stridelabs-mcp`'s core, `stridelabs-inworld` without `client-builder` and
-`stridelabs-perplexity` have none — they take the consumer's `reqwest::Client`, so the TLS stack and
+`stridelabs-mcp`'s core, `stridelabs-inworld` without `client-builder`,
+`stridelabs-login` and `stridelabs-perplexity` have none — they take the consumer's `reqwest::Client`, so the TLS stack and
 the process's rustls provider stay the consumer's choice (and
 `stridelabs-mcp` builds rmcp with no HTTP-client feature) — and
 `stridelabs-testing`'s Postgres pool and Redis probe talk to their servers in
