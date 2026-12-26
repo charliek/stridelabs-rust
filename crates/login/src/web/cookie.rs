@@ -39,10 +39,8 @@ pub enum CookieError {
 /// not sent with another site's requests, except when one opens the app
 /// (`SameSite=Lax`): a sign-in ends in just such a visit.
 ///
-/// Served over https it is `Secure`, and its name has a prefix that makes the
-/// browser refuse it from anywhere else: a neighbouring subdomain could
-/// otherwise plant one, and so finish its own sign-in in somebody's browser.
-/// Served over plain http, for local work, neither can be.
+/// Served over https it is `Secure` and its name has a prefix that holds the
+/// browser to that. Served over plain http, for local work, neither can be.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cookie {
     name: String,
@@ -52,12 +50,16 @@ pub struct Cookie {
 
 impl Cookie {
     /// A cookie of the whole app at `app_url`: `__Host-<name>`, with the path
-    /// `/`.
+    /// `/`. The browser takes it from this host alone. The one for a sign-in
+    /// and for a session: a neighbouring subdomain could otherwise plant its
+    /// own, and so finish its own sign-in in somebody's browser.
     pub fn host(app_url: &str, name: &str) -> Result<Self, CookieError> {
         Self::new(app_url, name, "/", "__Host-")
     }
 
-    /// One that the browser sends under `path` alone: `__Secure-<name>`.
+    /// One that the browser sends under `path` alone: `__Secure-<name>`. A
+    /// neighbouring subdomain can plant one, sealed or not (it can be a copy of
+    /// a good one), so believe nothing by it.
     pub fn at_path(app_url: &str, name: &str, path: &str) -> Result<Self, CookieError> {
         Self::new(app_url, name, path, "__Secure-")
     }

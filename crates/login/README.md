@@ -123,9 +123,25 @@ characters; then `-`; then the first eight hex digits of the profile's SHA-256.
 ```
 
 `resource` is `""` when there is none, and `expires_at` is Unix seconds. To
-read, take no lock. To change anything, hold an exclusive `flock` on the
-`.lock` file, read again, write `<name>.<anything>.tmp` with mode `0600`, sync
-it and rename it over the old file.
+read, take no lock. The file is at most 1 MiB; a larger one is refused.
+
+To change anything, hold an exclusive `flock` on the `.lock` file from before
+the reading to after the writing. To refresh, in this order:
+
+1. Read the file again: another process may have refreshed it, or signed out.
+2. Make `<name>.<anything>.tmp`, mode `0600`, write as many bytes into it as
+   the new login may need (the present one's size and 16 KiB), and sync it. A
+   disk that is full then nearly always shows itself now, not once the refresh
+   token is spent. Setting the file's length alone reserves nothing.
+3. Present the refresh token. If the answer is lost, present the same one once
+   more at most, within slauth's 30 seconds.
+4. Write the new login into that file, cut it to size, sync it, and rename it
+   over the old one. Only then use the new access token.
+5. Sync the directory, and after deleting a login too: otherwise a crash can
+   bring the spent one back. The change has been made even if this fails.
+
+A `<name>.*.tmp` found while holding `<name>.lock` is a killed process's:
+delete it. Leave another name's alone: its own lock may be held.
 
 **Nothing in it is encrypted.** The modes keep other users out; a program that
 runs as the same user can read it, as it can a browser's cookies.
@@ -182,15 +198,19 @@ that it names somebody.
 - **The client's key.** An assertion names the issuer as its audience. slauth
   wants that; a provider that wants its token address there, as Okta does,
   refuses it, and needs a client secret.
-- **Two providers that don't send `iss`** need a redirect address each: without
-  either, one can pass the other's code off as its own. The pending sign-in
-  names its provider, so give each provider its own route or read which one
-  from the sealed value.
+- **With more than one provider, a redirect address each**, registered there,
+  unless every one of them sends `iss` (RFC 9207). Otherwise one of them can
+  have another's code sent to itself (RFC 9700, 4.4). The callback route of a
+  provider must take only a sign-in that was begun at that provider: call
+  `finish` on that route's own `WebSignIn`, which refuses any other.
 - **A sealed value has no age.** Put an expiry in the session's own value and
   compare it. A sealed value can be read by whoever holds it: no secret of the
   app's belongs there.
 - **`Cookie`** adds `__Host-` or `__Secure-` over https and neither over plain
-  http, where browsers would refuse them. `same_origin` is the check for each
+  http, where browsers would refuse them. Keep the sign-in and the session in
+  `Cookie::host`: a neighbouring subdomain can plant a `Cookie::at_path` one,
+  sealed or not, since a seal doesn't stop the app's own value from being
+  copied. `same_origin` is the check for each
   request that changes something with the cookie alone.
 
 ## Testing

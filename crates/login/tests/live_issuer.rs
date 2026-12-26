@@ -28,6 +28,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use reqwest::header::{COOKIE, LOCATION, ORIGIN, SET_COOKIE};
 use reqwest::redirect::Policy;
+use reqwest::Method;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use stridelabs_auth::AssertionSigner;
@@ -59,7 +60,18 @@ fn cli_config() -> ClientConfig {
         .unwrap()
 }
 
-/// A browser with somebody signed in to slauth, as its pages would do it.
+/// Send it, or fail without the address, which can carry a code.
+async fn answer(request: reqwest::RequestBuilder) -> reqwest::Response {
+    let sent = request.send().await;
+    sent.map_err(reqwest::Error::without_url).unwrap()
+}
+
+async fn json_of(answer: reqwest::Response) -> Value {
+    serde_json::from_slice(&answer.bytes().await.unwrap()).unwrap_or_default()
+}
+
+/// A browser with somebody signed in to slauth, as its pages would do it. It
+/// goes to the issuer's own origin and nowhere else.
 #[derive(Clone)]
 struct Browser {
     issuer: Url,
@@ -69,6 +81,14 @@ struct Browser {
 impl Browser {
     async fn signed_in() -> Self {
         let issuer = Url::parse(&required("ISSUER")).unwrap();
+        // Nor does the crate, which takes these from the issuer's word.
+        let document = issuer.join("/.well-known/openid-configuration").unwrap();
+        let document = json_of(answer(http().get(document)).await).await;
+        for name in ["authorization", "token", "revocation"] {
+            let endpoint = document[format!("{name}_endpoint")].as_str().unwrap();
+            let endpoint = Url::parse(endpoint).unwrap();
+            assert_eq!(endpoint.origin(), issuer.origin(), "{name}");
+        }
         let cookies = BTreeMap::new();
         let mut browser = Self { issuer, cookies };
         let who = json!({ "email": required("EMAIL"), "password": required("PASSWORD") });
@@ -76,10 +96,16 @@ impl Browser {
         browser
     }
 
-    async fn send(&mut self, request: reqwest::RequestBuilder) -> reqwest::Response {
+    async fn send(&mut self, method: Method, url: &Url, body: String) -> reqwest::Response {
+        assert_eq!(url.origin(), self.issuer.origin(), "led away");
+        let request = http()
+            .request(method, url.clone())
+            .header(ORIGIN, self.issuer.origin().ascii_serialization())
+            .header("content-type", "application/json")
+            .body(body);
         let pairs = self.cookies.iter().map(|(n, v)| format!("{n}={v}"));
         let line = pairs.collect::<Vec<_>>().join("; ");
-        let answer = request.header(COOKIE, line).send().await.unwrap();
+        let answer = answer(request.header(COOKIE, line)).await;
         for cookie in answer.headers().get_all(SET_COOKIE) {
             let pair = cookie.to_str().unwrap().split(';').next().unwrap();
             let (name, value) = pair.split_once('=').unwrap();
@@ -89,23 +115,20 @@ impl Browser {
     }
 
     async fn post(&mut self, path: &str, body: &Value) -> Value {
-        let request = http()
-            .post(self.issuer.join(path).unwrap())
-            .header(ORIGIN, self.issuer.origin().ascii_serialization())
-            .header("content-type", "application/json")
-            .body(body.to_string());
-        let answer = self.send(request).await;
+        let url = self.issuer.join(path).unwrap();
+        let answer = self.send(Method::POST, &url, body.to_string()).await;
         assert!(answer.status().is_success(), "{path}: {}", answer.status());
-        let body = answer.bytes().await.unwrap();
-        serde_json::from_slice(&body).unwrap_or_default()
+        json_of(answer).await
     }
 
     /// Open the address, say yes on the consent page if it shows, and give
-    /// back the address the app is called at.
+    /// back the address the app is called at: the one it asked for.
     async fn approve(mut self, address: &str) -> Url {
         let mut at = Url::parse(address).unwrap();
+        let back = at.query_pairs().find(|(name, _)| name == "redirect_uri");
+        let back = Url::parse(&back.unwrap().1).unwrap();
         for _ in 0..12 {
-            let answer = self.send(http().get(at.clone())).await;
+            let answer = self.send(Method::GET, &at, String::new()).await;
             let status = answer.status();
             assert!(status.is_redirection(), "{}: {status}", at.path());
             at = at
@@ -118,8 +141,7 @@ impl Browser {
                 at = Url::parse(next["redirect_to"].as_str().unwrap()).unwrap();
             }
             assert_ne!(at.path(), "/login", "nobody is signed in");
-            let has = |name: &str| at.query_pairs().any(|(n, _)| n == name);
-            if has("state") && (has("code") || has("error")) && at.path().ends_with("/callback") {
+            if (at.origin(), at.path()) == (back.origin(), back.path()) {
                 return at;
             }
         }
@@ -151,22 +173,18 @@ fn on_disk(dir: &Path, name: &str) -> String {
     login[name].as_str().unwrap().to_owned()
 }
 
-/// Present a refresh token as any client would; the OAuth error, if refused.
-async fn present(refresh_token: &str) -> Option<String> {
+/// Whether the provider takes a refresh token to be over. It may quote it.
+async fn is_over(refresh_token: &str) -> bool {
     let form = url::form_urlencoded::Serializer::new(String::new())
         .append_pair("grant_type", "refresh_token")
         .append_pair("client_id", &required("CLI_CLIENT"))
         .append_pair("refresh_token", refresh_token)
         .finish();
-    let answer = http()
+    let request = http()
         .post(format!("{}/oauth2/token", required("ISSUER")))
         .header("content-type", "application/x-www-form-urlencoded")
-        .body(form)
-        .send()
-        .await
-        .unwrap();
-    let body: Value = serde_json::from_slice(&answer.bytes().await.unwrap()).unwrap();
-    body["error"].as_str().map(str::to_owned)
+        .body(form);
+    json_of(answer(request).await).await["error"] == "invalid_grant"
 }
 
 const DIR: &str = "STRIDELABS_LOGIN_LIVE_DIR";
@@ -190,7 +208,8 @@ async fn a_command_line_signs_in() {
         let (browser, url) = (browser.clone(), url.to_owned());
         tokio::spawn(async move {
             let back = browser.approve(&url).await;
-            let page = http().get(back).send().await.unwrap();
+            assert_eq!(back.host_str(), Some("127.0.0.1"));
+            let page = answer(http().get(back)).await;
             assert!(page.status().is_success());
         });
         Ok(())
@@ -222,7 +241,8 @@ async fn a_command_line_signs_in() {
         on_disk(&logins, "access_token"),
         on_disk(&logins, "refresh_token"),
     );
-    assert_eq!(session.access_token().await.unwrap().expose(), first);
+    let token = session.access_token().await.unwrap();
+    assert!(token.expose() == first, "the stored one is used");
 
     // Five processes at once, each finding the token over: one refresh.
     let processes: Vec<_> = (0..5)
@@ -253,7 +273,7 @@ async fn a_command_line_signs_in() {
     let gone = session.access_token().await;
     assert!(matches!(gone, Err(SessionError::NotSignedIn)));
     // The provider knows it too: a copy of the token is no good.
-    assert_eq!(present(&refreshed).await.as_deref(), Some("invalid_grant"));
+    assert!(is_over(&refreshed).await, "revoked at the provider");
 }
 
 #[tokio::test]

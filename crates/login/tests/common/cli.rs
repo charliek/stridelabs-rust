@@ -9,11 +9,10 @@ use stridelabs_login::cli::{
     begin_pasted, sign_in, ClientConfig, ListenerOptions, LoginFile, Pages, Replaced, Session,
     SignInError, SignedIn,
 };
-use stridelabs_login::Secret;
 
 use crate::common::{client, Issuer, CLIENT, RESOURCE};
 
-pub const PROFILE: &str = "https://app.example";
+const PROFILE: &str = "https://app.example";
 
 pub fn config(issuer: &Issuer) -> ClientConfig {
     ClientConfig::new(&issuer.url, CLIENT, "openid email offline_access")
@@ -41,7 +40,7 @@ pub async fn browser_sign_in(
     sign_in(&client(), config, &opener, &options).await
 }
 
-pub const TIMEOUT: Duration = Duration::from_secs(20);
+const TIMEOUT: Duration = Duration::from_secs(20);
 
 /// The quickest way to a sign-in.
 pub async fn signed_in(issuer: &Issuer) -> SignedIn {
@@ -75,8 +74,4 @@ pub fn on_disk(dir: &Path, name: &str) -> String {
     let text = std::fs::read(file(dir).path()).unwrap();
     let login: serde_json::Value = serde_json::from_slice(&text).unwrap();
     login[name].as_str().unwrap().to_owned()
-}
-
-pub fn secret(value: &str) -> Secret {
-    Secret::new(value)
 }

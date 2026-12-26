@@ -8,7 +8,10 @@ use url::{form_urlencoded, Host, Url};
 
 /// The most of an answer that is read: a discovery document or three tokens
 /// are a few KiB.
-pub(crate) const BODY_LIMIT: usize = 256 * 1024;
+const BODY_LIMIT: usize = 256 * 1024;
+
+/// One request's deadline while a person is waiting.
+pub(crate) const DEADLINE: Duration = Duration::from_secs(10);
 
 /// Why there is no answer. The text is all this crate's own: a transport
 /// error's can quote what the other side sent, and its URL can carry a code.
@@ -38,11 +41,6 @@ impl Answer {
         (200..300).contains(&self.status)
     }
 
-    /// The provider can't answer for now.
-    pub fn is_passing(&self) -> bool {
-        is_passing(self.status)
-    }
-
     /// The body as `T`, or why not, quoting nothing.
     pub fn json<T: serde::de::DeserializeOwned>(&self) -> Result<T, String> {
         let body = self
@@ -53,6 +51,7 @@ impl Answer {
     }
 }
 
+/// The provider can't answer for now.
 pub(crate) fn is_passing(status: u16) -> bool {
     status >= 500 || status == 429
 }
@@ -136,7 +135,7 @@ pub(crate) fn provider_url(value: &str) -> Result<Url, UrlFault> {
     }
 }
 
-pub(crate) fn is_this_machine(url: &Url) -> bool {
+fn is_this_machine(url: &Url) -> bool {
     match url.host() {
         Some(Host::Domain(name)) => name == "localhost",
         Some(Host::Ipv4(ip)) => ip.is_loopback(),

@@ -14,13 +14,13 @@ default = []
 # A command line: the three ways to sign in, and the login file that many
 # processes share. Unix only. No server crate and no JWT library: a
 # command-line binary compiles none of them (CI's guard).
-cli = ["_flow", "dep:rustix"]
+cli = ["_flow", "dep:rustix", "dep:tracing"]
 # An app's own server: the code exchange, the ID token's checks (through
 # stridelabs-auth's `Verifier`), and cookies. aws-lc-rs signs the cookies: the
 # crypto backend stridelabs-auth already brings, so no crate joins the graph.
 web = ["_flow", "dep:aws-lc-rs", "dep:http", "dep:stridelabs-auth"]
 # What the two share. Not one to turn on by itself.
-_flow = ["dep:reqwest", "dep:serde", "dep:serde_json", "dep:sha2", "dep:thiserror", "dep:tokio", "dep:tracing", "dep:url"]
+_flow = ["dep:reqwest", "dep:serde", "dep:serde_json", "dep:sha2", "dep:thiserror", "dep:tokio", "dep:url"]
 
 [lints]
 workspace = true

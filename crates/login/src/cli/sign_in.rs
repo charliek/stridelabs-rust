@@ -13,14 +13,12 @@ use super::loopback::{free_port, redirect_uri, ListenerOptions, LoopbackListener
 use super::opener::BrowserOpener;
 use super::ClientConfig;
 use crate::discovery::{fetch, DiscoveryError, Document, Rule};
+use crate::http::DEADLINE;
 use crate::pkce::challenge;
 use crate::redirect::{Expected, Redirect};
 use crate::text::{error_code, prose};
 use crate::token::{self, TokenError, Tokens};
 use crate::{random_token, Secret};
-
-/// One request's deadline while a person is waiting.
-pub(crate) const DEADLINE: Duration = Duration::from_secs(10);
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]

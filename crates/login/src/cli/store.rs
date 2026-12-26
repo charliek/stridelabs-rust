@@ -111,16 +111,19 @@ impl LoginFile {
         &self.path
     }
 
+    fn dir(&self) -> &Path {
+        self.path.parent().expect("made by joining a directory")
+    }
+
     pub(crate) fn has_directory(&self) -> bool {
-        self.path.parent().is_some_and(Path::exists)
+        self.dir().exists()
     }
 
     /// A rename or a removal lasts through a crash once the directory is
     /// synced. It has happened either way, so a file system that can't do that
     /// has not failed.
     fn sync_dir(&self) {
-        let dir = self.path.parent().expect("made by joining a directory");
-        if let Err(err) = File::open(dir).and_then(|dir| dir.sync_all()) {
+        if let Err(err) = File::open(self.dir()).and_then(|dir| dir.sync_all()) {
             tracing::warn!("a change to the login may not outlast a crash: {err}");
         }
     }
@@ -209,8 +212,7 @@ impl LoginFile {
     /// for up to `timeout`. It belongs to the open file, so it ends with the
     /// process: a crash leaves a lock file, never a lock.
     pub(crate) async fn lock(&self, timeout: Duration) -> Result<LockedLogin<'_>, StoreError> {
-        let dir = self.path.parent().expect("made by joining a directory");
-        make_private(dir)?;
+        make_private(self.dir())?;
         let path = self.path.with_extension("lock");
         let failed = |source| StoreError::Io {
             path: path.clone(),
@@ -291,11 +293,11 @@ impl LockedLogin<'_> {
     /// Take away what a process that was killed half-way left behind. Only
     /// the lock's holder has such a file, so any that is there is nobody's.
     fn sweep(&self) {
-        let path = &self.file.path;
-        let (Some(dir), Some(stem)) = (path.parent(), path.file_stem()) else {
+        let Some(stem) = self.file.path.file_stem() else {
             return;
         };
         let prefix = format!("{}.", stem.to_string_lossy());
+        let dir = self.file.dir();
         for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
             let name = entry.file_name();
             let name = name.to_string_lossy();

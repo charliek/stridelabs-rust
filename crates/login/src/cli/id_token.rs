@@ -89,7 +89,7 @@ pub(crate) fn account(id_token: &Secret, asked: &Asked<'_>) -> Result<Account, &
             return Err("it does not say that the password was given recently");
         }
     }
-    if claims.sub.is_empty() {
+    if claims.sub.trim().is_empty() {
         return Err("it names nobody");
     }
     let clean = |text: Option<String>| text.map(|t| prose(&t)).filter(|t| !t.is_empty());
@@ -159,6 +159,7 @@ mod tests {
             (json!({ "nonce": "nonce-2" }), "another sign-in"),
             (json!({ "nonce": null }), "another sign-in"),
             (json!({ "sub": "" }), "nobody"),
+            (json!({ "sub": " " }), "nobody"),
             (json!({ "exp": "soon" }), "cannot be read"),
         ] {
             let error = read(over.clone()).unwrap_err();

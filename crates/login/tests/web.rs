@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
-use common::{client, Fault, Issuer, CLIENT, RESOURCE};
+use common::{client, unix_now, Fault, Issuer, CLIENT, RESOURCE};
 use http::header::{HeaderMap, COOKIE};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -171,8 +171,7 @@ async fn a_sign_in_has_ten_minutes() {
     let (address, pending) = web.begin(landing("a"), None).await.unwrap();
     let back = issuer.browse(address.expose()).await;
     let mut old = serde_json::to_value(&pending).unwrap();
-    let now = std::time::SystemTime::now();
-    let now = now.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let now = unix_now();
     let left = old["x"].as_u64().unwrap() - now;
     assert!((595..=600).contains(&left));
     old["x"] = json!(now);
@@ -239,8 +238,7 @@ async fn an_id_token_that_is_not_this_sign_ins_is_refused() {
     there_and_back(&issuer, &sign_in_at(&issuer)).await.unwrap();
 
     // Signed by a key that isn't the provider's, under the name of one that is.
-    let now = std::time::SystemTime::now();
-    let now = now.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let now = unix_now();
     let claims =
         json!({ "iss": issuer.url, "aud": CLIENT, "sub": "u", "iat": now, "exp": now + 60 });
     let web = sign_in_at(&issuer);

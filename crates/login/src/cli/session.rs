@@ -22,43 +22,35 @@ use std::time::{Duration, SystemTime};
 
 use super::clock::{from_unix, unix_seconds, Clock, SystemClock};
 use super::id_token::Account;
-use super::sign_in::{SignedIn, DEADLINE};
+use super::sign_in::SignedIn;
 use super::store::{LoginFile, StoreError, StoredLogin};
 use super::ClientConfig;
 use crate::discovery::{fetch, DiscoveryError, Document, Rule};
-use crate::http::{form, send, TransportError};
+use crate::http::{form, send, TransportError, DEADLINE};
 use crate::token::{self, refusal, TokenError, Tokens, LONGEST_LIFE};
 use crate::Secret;
 
-/// The refresh's timing. It is not a setting: the numbers depend on each
-/// other. With the lock held there is one discovery and at most two attempts,
-/// 25 seconds of requests in all, which is under what others wait for the
-/// lock; and the second attempt starts well inside slauth's 30 seconds. When
-/// both answers are lost, the next process presents the token again: it is
-/// either not spent yet, or nobody holds what it was spent for.
-#[derive(Debug, Clone)]
-struct Policy {
-    /// Refresh once the access token has no more than this left.
-    ahead: Duration,
-    /// Discovery's deadline, and each attempt's.
-    attempt: Duration,
-    pause: Duration,
-    lock: Duration,
-    /// The access token's life when the provider does not say.
-    life: Duration,
-}
+// The refresh's timing. None of it is a setting: the numbers depend on each
+// other. With the lock held there is one discovery and at most two attempts,
+// 25 seconds of requests in all, which is under what others wait for the
+// lock; and the second attempt starts well inside slauth's 30 seconds. When
+// both answers are lost, the next process presents the token again: it is
+// either not spent yet, or nobody holds what it was spent for.
 
-impl Default for Policy {
-    fn default() -> Self {
-        Self {
-            ahead: Duration::from_secs(60),
-            attempt: Duration::from_secs(8),
-            pause: Duration::from_secs(1),
-            lock: Duration::from_secs(45),
-            life: Duration::from_secs(5 * 60),
-        }
-    }
-}
+/// Refresh once the access token has no more than this left.
+const AHEAD: Duration = Duration::from_secs(60);
+
+/// Discovery's deadline, and each attempt's.
+const ATTEMPT: Duration = Duration::from_secs(8);
+
+/// Between the two attempts.
+const PAUSE: Duration = Duration::from_secs(1);
+
+/// How long the lock is waited for.
+const LOCK: Duration = Duration::from_secs(45);
+
+/// The access token's life when the provider does not say.
+const LIFE: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -141,7 +133,6 @@ pub struct Session {
     http: reqwest::Client,
     file: LoginFile,
     clock: Arc<dyn Clock>,
-    policy: Policy,
 }
 
 impl Session {
@@ -150,7 +141,6 @@ impl Session {
             http,
             file,
             clock: Arc::new(SystemClock),
-            policy: Policy::default(),
         }
     }
 
@@ -197,7 +187,7 @@ impl Session {
 
     async fn token(&self, refused: Option<&Secret>) -> Result<Secret, SessionError> {
         let login = self.file.read()?.ok_or(SessionError::NotSignedIn)?;
-        if self.will_do(&login, refused, self.policy.ahead) {
+        if self.will_do(&login, refused, AHEAD) {
             return Ok(login.access_token);
         }
         let refresh = tokio::spawn({
@@ -242,10 +232,10 @@ impl Session {
 
     /// Replace the access token, unless another process just did.
     async fn refresh(&self, refused: Option<&Secret>) -> Result<Secret, SessionError> {
-        let locked = self.file.lock(self.policy.lock).await?;
+        let locked = self.file.lock(LOCK).await?;
         // It may have been refreshed, signed out or found ended meanwhile.
         let login = locked.read()?.ok_or(SessionError::Ended)?;
-        if self.will_do(&login, refused, self.policy.ahead) {
+        if self.will_do(&login, refused, AHEAD) {
             return Ok(login.access_token);
         }
         let reserved = locked.reserve()?;
@@ -257,7 +247,7 @@ impl Session {
             rotated => rotated?,
         };
         let refreshed = StoredLogin {
-            expires_at: self.expiry(asked_at, tokens.expires_in),
+            expires_at: expiry(asked_at, tokens.expires_in),
             access_token: tokens.access_token,
             // A provider that does not rotate keeps the old one.
             refresh_token: tokens.refresh_token.unwrap_or(login.refresh_token),
@@ -294,7 +284,7 @@ impl Session {
         loop {
             let asked_at = self.now();
             let request = self.http.post(endpoint.clone());
-            let answer = token::request(request, &endpoint, &form, self.policy.attempt);
+            let answer = token::request(request, &endpoint, &form, ATTEMPT);
             let err = match answer.await {
                 Ok(tokens) => return Ok((tokens, asked_at)),
                 Err(err) => err,
@@ -312,16 +302,12 @@ impl Session {
             if !std::mem::take(&mut again) {
                 return Err(SessionError::Unavailable(err.to_string()));
             }
-            tokio::time::sleep(self.policy.pause).await;
+            tokio::time::sleep(PAUSE).await;
         }
     }
 
     async fn document(&self, login: &StoredLogin) -> Result<Document, DiscoveryError> {
-        fetch(&self.http, login.config.issuer(), self.policy.attempt).await
-    }
-
-    fn expiry(&self, asked_at: u64, life: Option<Duration>) -> u64 {
-        asked_at + life.unwrap_or(self.policy.life).as_secs()
+        fetch(&self.http, login.config.issuer(), ATTEMPT).await
     }
 
     /// Store a new sign-in in the place of the one there was, if any. If it
@@ -348,13 +334,13 @@ impl Session {
     }
 
     async fn store(&self, signed_in: &SignedIn) -> Result<Option<StoredLogin>, StoreError> {
-        let locked = self.file.lock(self.policy.lock).await?;
+        let locked = self.file.lock(LOCK).await?;
         // One that can't be read is replaced all the same.
         let previous = locked.read().ok().flatten();
         locked.reserve()?.commit(&StoredLogin {
             config: signed_in.config.clone(),
             account: signed_in.account.clone(),
-            expires_at: self.expiry(signed_in.asked_at, signed_in.expires_in),
+            expires_at: expiry(signed_in.asked_at, signed_in.expires_in),
             access_token: signed_in.access_token.clone(),
             refresh_token: signed_in.refresh_token.clone(),
         })?;
@@ -377,7 +363,7 @@ impl Session {
         }
         // Even with no login there: a sign-in that was killed as it was stored
         // can have left its tokens, and whoever takes the lock sweeps them.
-        let locked = self.file.lock(self.policy.lock).await?;
+        let locked = self.file.lock(LOCK).await?;
         let outcome = match locked.read() {
             Ok(None) => return Ok(None),
             Ok(Some(login)) => SignedOut {
@@ -427,6 +413,10 @@ impl Session {
             Err(failed(refusal(&answer).to_string()))
         }
     }
+}
+
+fn expiry(asked_at: u64, life: Option<Duration>) -> u64 {
+    asked_at + life.unwrap_or(LIFE).as_secs()
 }
 
 /// Whether the answer may have been lost on its way, or the provider can't

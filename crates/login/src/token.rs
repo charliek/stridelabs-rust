@@ -6,7 +6,7 @@ use reqwest::RequestBuilder;
 use serde::Deserialize;
 use url::Url;
 
-use crate::http::{form, send, Answer, TransportError};
+use crate::http::{form, is_passing, send, Answer, TransportError};
 use crate::text::{error_code, is_token_text};
 use crate::Secret;
 
@@ -84,7 +84,7 @@ pub(crate) async fn request(
 /// What a non-2xx answer says.
 pub(crate) fn refusal(answer: &Answer) -> TokenError {
     let status = answer.status;
-    if answer.is_passing() {
+    if is_passing(status) {
         return TokenError::Server { status };
     }
     match answer.json::<RawError>() {

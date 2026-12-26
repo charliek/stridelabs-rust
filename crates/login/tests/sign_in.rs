@@ -14,6 +14,12 @@ use stridelabs_login::cli::{
 };
 use stridelabs_login::{DiscoveryError, TokenError, TransportError};
 
+fn state_in(authorize_url: &str) -> String {
+    let url = url::Url::parse(authorize_url).unwrap();
+    let mut pairs = url.query_pairs().into_owned();
+    pairs.find(|(name, _)| name == "state").unwrap().1
+}
+
 #[tokio::test]
 async fn a_browser_on_this_machine_signs_in() {
     let issuer = Issuer::start().await;
@@ -71,10 +77,8 @@ async fn a_pasted_address_signs_in_after_wrong_ones() {
     not_it(back.query().unwrap());
     not_it(back.as_str().replace("127.0.0.1", "127.0.0.2").as_str());
     not_it(pending.authorize_url().expose());
-    let state = pending.authorize_url().expose();
-    let state = url::Url::parse(state).unwrap();
-    let state = state.query_pairs().find(|(k, _)| k == "state").unwrap().1;
-    let stale = back.as_str().replace(&*state, "another-state");
+    let state = state_in(pending.authorize_url().expose());
+    let stale = back.as_str().replace(&state, "another-state");
     let stale = pending.read_address(&stale).unwrap_err();
     assert!(matches!(stale, CallbackError::OtherSignIn));
     assert!(earlier.read_address(back.as_str()).is_err());
@@ -258,10 +262,9 @@ async fn nothing_prints_a_secret() {
     let url = pending.authorize_url().expose().to_owned();
     let back = issuer.browse(&url).await;
     let code = pending.read_address(back.as_str()).unwrap();
-    let state = url::Url::parse(&url).unwrap();
-    let state = state.query_pairs().find(|(k, _)| k == "state").unwrap().1;
+    let state = state_in(&url);
     let printed = format!("{pending:?} {code:?} {}", pending.authorize_url());
-    assert!(!printed.contains(&*state) && !printed.contains("canary"));
+    assert!(!printed.contains(&state) && !printed.contains("canary"));
 
     let signed_in = signed_in(&issuer).await;
     let printed = format!("{signed_in:?}");

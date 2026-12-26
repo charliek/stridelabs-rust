@@ -55,7 +55,6 @@ struct Code {
 
 struct Device {
     challenge: Option<String>,
-    approved: bool,
     redeemed: bool,
 }
 
@@ -207,8 +206,7 @@ impl Issuer {
     }
 
     fn id_token(&self, subject: &str, nonce: Option<&str>) -> String {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-        let now = now.as_secs();
+        let now = unix_now();
         let mut claims = json!({
             "iss": self.url, "aud": CLIENT, "sub": format!("u-{subject}"),
             "iat": now, "exp": now + 600, "auth_time": now,
@@ -220,6 +218,11 @@ impl Issuer {
         lay_over(&mut claims, &self.world().claims);
         TestKey::primary().mint(&claims)
     }
+}
+
+pub fn unix_now() -> u64 {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH);
+    since.unwrap().as_secs()
 }
 
 pub fn client() -> reqwest::Client {
@@ -431,7 +434,6 @@ async fn device(State(issuer): State<Issuer>, headers: HeaderMap, body: String) 
     let code = format!("device-canary-{}", world.issued);
     let device = Device {
         challenge: form.get("code_challenge").cloned(),
-        approved: false,
         redeemed: false,
     };
     world.devices.insert(code.clone(), device);
@@ -464,7 +466,6 @@ async fn poll(issuer: &Issuer, form: &Form) -> Result<Value, &'static str> {
     if !verified || std::mem::replace(&mut found.redeemed, true) {
         return Err("invalid_grant");
     }
-    found.approved = true;
     let subject = world.subject.clone();
     drop(world);
     Ok(signed_in(issuer, &subject, None))

@@ -14,15 +14,12 @@ use tokio::time::timeout;
 use super::client::{Proof, WebClient};
 use crate::audience::Audience;
 use crate::discovery::{fetch, DiscoveryError, Document, Rule};
-use crate::http::{send, TransportError};
+use crate::http::{send, TransportError, DEADLINE};
 use crate::pkce::challenge;
 use crate::redirect::{Expected, Redirect};
 use crate::text::error_code;
 use crate::token::{self, TokenError, Tokens};
 use crate::{random_token, Secret};
-
-/// One request to the provider, with a person waiting for it.
-const DEADLINE: Duration = Duration::from_secs(10);
 
 /// How long a discovery document is used for.
 const DISCOVERY_LIFE: Duration = Duration::from_secs(60 * 60);
@@ -490,7 +487,7 @@ struct IdClaims {
 }
 
 /// The claims about the person, from the ID token or from userinfo.
-#[derive(Default, Deserialize)]
+#[derive(Deserialize)]
 struct Profile {
     email: Option<String>,
     /// A boolean, or from some providers its text.

@@ -140,7 +140,7 @@ p {{ margin: 0; color: var(--muted); }}
 }
 
 /// Escape text for HTML element content and attribute values.
-pub(crate) fn escape(text: &str) -> String {
+fn escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         match c {
