@@ -230,6 +230,12 @@ impl LoginFile {
             let why = "is not a lock file of this user's".into();
             return Err(StoreError::Unusable { path, why });
         }
+        // A strict umask takes away the owner's own access too, and then no
+        // other process could ever open it: the file is never replaced.
+        if found.permissions().mode() & 0o777 != 0o600 {
+            let private = Permissions::from_mode(0o600);
+            lock.set_permissions(private).map_err(failed)?;
+        }
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             match lock.try_lock() {
@@ -716,5 +722,32 @@ mod tests {
         assert!(!waiting.is_finished());
         drop(first);
         waiting.await.unwrap().unwrap();
+    }
+
+    /// The umask is the whole process's, so this starts itself again to have
+    /// one of its own: the strictest, which leaves the owner nothing.
+    #[tokio::test]
+    async fn the_lock_file_can_be_opened_again_whatever_the_umask() {
+        const DIR: &str = "STRIDELABS_LOGIN_TEST_UMASK_DIR";
+        let name = "the_lock_file_can_be_opened_again_whatever_the_umask";
+        let Some(dir) = std::env::var_os(DIR) else {
+            let dir = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([name, "--nocapture"])
+                .env(DIR, dir.path())
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{said}");
+            assert_eq!(names(dir.path()).len(), 2, "it did run");
+            return;
+        };
+        let _ = rustix::process::umask(rustix::fs::Mode::from_bits_truncate(0o777));
+        let file = LoginFile::new(dir, "https://app.example");
+        save(&file, &login("rt-1")).await;
+        save(&file, &login("rt-2")).await;
+        assert_eq!(file.read().unwrap(), Some(login("rt-2")));
+        let lock = file.path().with_extension("lock");
+        assert_eq!((mode(file.path()), mode(&lock)), (0o600, 0o600));
     }
 }
