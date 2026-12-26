@@ -3,13 +3,39 @@
 All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
-Versioning is lockstep across all twelve crates in this workspace (one
+Versioning is lockstep across all thirteen crates in this workspace (one
 `[workspace.package].version`, bumped together regardless of which crate(s)
 changed) rather than independent per-crate versioning —
 see the root README's "Consuming these crates" section for what that means
 for a consumer's pin.
 
 ## [Unreleased]
+
+### A new crate, stridelabs-login: signing in with OpenID Connect
+
+For the apps whose command lines and servers sign people in through slauth, or
+another OpenID Connect provider; falconer and parcel are the first two.
+**Nothing changes in the other crates.** `default = []`; two features:
+
+- **`cli`** (macOS and Linux). `sign_in` through a loopback redirect,
+  `begin_pasted` for a browser on another machine, `begin_device` for the
+  device grant (RFC 8628), and `Session`: one login file, mode 0600, that any
+  number of short-lived processes share. A refresh happens once, under a lock,
+  after there is room on the disk for its result. Only `invalid_grant` ends a
+  login. Signing out revokes (RFC 7009) and deletes. No browser is opened
+  without a terminal, and no refresh token is ever printed. The file format
+  and names are those of falconer's copy, whose logins open as they are.
+- **`web`**. `WebSignIn`: the code flow of an app's server with PKCE, `state`,
+  `nonce` and RFC 9207's `iss`; a public client, a client secret or
+  `private_key_jwt` (stridelabs-auth's `AssertionSigner`); the ID token's
+  checks (RS256) through stridelabs-auth's `Verifier`. `Cookie` and
+  `CookieKey` keep parcel's cookies: a session is the same byte for byte, and
+  a sign-in under way during the switch opens on either side of it.
+
+The consumer's `reqwest::Client` is used throughout, so the crate selects no
+TLS (CI-guarded, as is that `cli` brings no JWT library and no server crate).
+Workspace: `rustix` and `subtle` are named in `[workspace.dependencies]`; both
+were in `Cargo.lock` already.
 
 ## [0.14.2] - 2026-12-24
 
