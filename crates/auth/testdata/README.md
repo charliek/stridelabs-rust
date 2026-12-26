@@ -14,6 +14,10 @@ end up here.
 | `test_jwks.json` | Its public half, as a one-key JWKS |
 | `test_signing_key_2.pem` | Private key for kid `stridelabs-test-key-2` |
 | `test_jwks_2.json` | Its public half, as a one-key JWKS |
+| `rfc9964_ml_dsa_44.json` | RFC 9964 appendix A.1's ML-DSA-44 example, the published private key and the token it signed, copied from the RFC (a code component, so under the Revised BSD License: Copyright (c) IETF Trust and the persons identified as its authors) |
+
+The two ML-DSA-44 test keypairs have no file: each is a 32-byte seed of one
+repeated byte, in `test_support.rs` (`MlDsaTestKey`), and just as throwaway.
 
 The second pair exists so tests can express the two failures that need a key
 the verifier does *not* trust: a token with a valid-looking signature made by

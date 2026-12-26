@@ -152,12 +152,13 @@ redis = { version = "1", default-features = false, features = ["tokio-comp"] }
 # upstream). Consumers must never enable `rust_crypto`. stridelabs-auth's
 # `signing_and_verifying_work_on_the_one_crypto_backend` panics if this breaks.
 jsonwebtoken = { version = "11", default-features = false, features = ["aws_lc_rs"] }
-# stridelabs-auth's `client-assertion` signs with it directly: the same crate,
-# and so the same one crypto backend, that `aws_lc_rs` above brings
+# stridelabs-auth verifies ML-DSA-44 signatures with it directly (jsonwebtoken
+# has no such algorithm), and its `client-assertion` signs with it
 # (jsonwebtoken signs only from its own key types, which expose no public half
-# for the `kid`). The two features are among the defaults jsonwebtoken already
-# turns on, so naming them adds nothing.
-aws-lc-rs = { version = "1", default-features = false, features = [
+# for the `kid`): the same crate, and so the same one crypto backend, that
+# `aws_lc_rs` above brings. 1.18 for its ML-DSA. The two features are among the
+# defaults jsonwebtoken already turns on, so naming them adds nothing.
+aws-lc-rs = { version = "1.18", default-features = false, features = [
     "aws-lc-sys",
     "alloc",
 ] }

@@ -453,9 +453,11 @@ fn skipping_members_does_not_validate_utf8_so_the_screen_does() {
     );
     assert!(serde_json::from_slice::<JsonObject>(b"{\"x\":\"\xc3\xbf\"}").is_ok());
 
-    let refused = kid_for_lookup(
+    let rs256 = &[SigningAlgorithm::Rs256];
+    let refused = screened(
         "eyJhbGciOiJSUzI1NiIsImtpZCI6ImsifQ.eyJ4Ijoi_yJ9.AA",
         ScreenPolicy::Strict,
+        rs256,
     );
     assert!(
         matches!(refused, Err(AuthError::MalformedToken)),
@@ -466,7 +468,9 @@ fn skipping_members_does_not_validate_utf8_so_the_screen_does() {
         URL_SAFE_NO_PAD.encode(b"{\"x\":\"\xc3\xbf\"}")
     );
     assert_eq!(
-        kid_for_lookup(&control, ScreenPolicy::Strict).expect("valid UTF-8 passes"),
+        screened(&control, ScreenPolicy::Strict, rs256)
+            .expect("valid UTF-8 passes")
+            .kid(),
         "k"
     );
 }

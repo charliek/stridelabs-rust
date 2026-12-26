@@ -1,5 +1,6 @@
 //! The resource-server half of slauth, the StrideLabs auth service: verify the
-//! RS256 access tokens that slauth issues — or, through
+//! access tokens that slauth issues (RS256, and ML-DSA-44 where a service opts
+//! in: [`ClaimChecks::with_algorithms`]) — or, through
 //! [`Verifier::for_issuer`], another issuer's, under claim rules the consumer
 //! chooses — and hash the personal access tokens a service issues for itself.
 //!
@@ -63,7 +64,7 @@
 //! whether `iss` must be a string, not an array holding the issuer (by
 //! default not: [`ClaimChecks::with_string_issuer`]).
 //! Everything else is [`Verifier::new`]'s, from the same code: RS256
-//! only, a `kid` required, the key-fitness rules, and a [`JwksCache`] the
+//! only (unless [`ClaimChecks::with_algorithms`] says otherwise), a `kid` required, the key-fitness rules, and a [`JwksCache`] the
 //! verifier builds itself from the URL it is given, with an optional TTL, so
 //! a key set is never served past it. [`Verifier::claims_with_jwks_checked`]
 //! is the network-free twin, and [`Verifier::claims_with_jwks`] is it with
@@ -211,7 +212,7 @@
 //! | `http` | off | `From<AuthError> for stridelabs_http::AppError` |
 //! | `client-assertion` | off | `client_assertion` — `AssertionSigner`, signing `private_key_jwt` client assertions with aws-lc-rs |
 //! | `introspection` | off | `introspection` — `Introspector` and `PatValidator::introspecting`; implies `client-assertion` |
-//! | `test-support` | off | `test_support` — offline JWT minting against two committed throwaway keypairs |
+//! | `test-support` | off | `test_support` — offline JWT minting against committed throwaway keypairs, two RSA and two ML-DSA-44 |
 //!
 //! The `http` feature is named for the **stridelabs-http** crate it bridges
 //! to, not for the `http` types crate that `axum` pulls in. Both names are
@@ -223,6 +224,7 @@ pub mod config;
 pub mod error;
 mod json;
 pub mod jwks;
+mod ml_dsa;
 pub mod pat;
 pub mod scope;
 pub mod screen;
@@ -264,7 +266,7 @@ pub use slauth_pat::{
 };
 pub use verify::{
     issuer_is_a_string, time_claims_are_whole_seconds, Audience, ClaimChecks, Claims,
-    VerifiedIdentity, Verifier, DEFAULT_LEEWAY,
+    SigningAlgorithm, VerifiedIdentity, Verifier, DEFAULT_LEEWAY,
 };
 
 #[cfg(feature = "axum")]

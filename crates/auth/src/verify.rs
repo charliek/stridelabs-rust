@@ -19,7 +19,8 @@ use crate::config::{redact_issuer, SlauthConfig};
 use crate::error::{invalid_token, AuthError, UnusableReason};
 use crate::json::Json;
 use crate::jwks::JwksCache;
-use crate::screen::{kid_for_lookup, ScreenPolicy};
+use crate::ml_dsa;
+use crate::screen::{screened, ScreenPolicy, Screened};
 
 /// The clock-skew leeway a [`ClaimChecks`] applies to `exp` (and to `nbf`,
 /// when it is checked) unless [`ClaimChecks::with_leeway`] replaces it:
@@ -59,6 +60,22 @@ const NOT_AN_ACCESS_TOKEN_TYPE: &str = "token type is not accepted";
 /// cannot (`1e400`). The reason [`invalid_token`] gives claims that
 /// deserialize badly.
 const CLAIMS_MALFORMED: &str = "claims are malformed";
+
+/// An algorithm an access token may be signed with
+/// ([`ClaimChecks::with_algorithms`]).
+///
+/// `#[non_exhaustive]`: another can join without breaking a consumer's
+/// `match`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum SigningAlgorithm {
+    /// `RS256`: RSASSA-PKCS1-v1_5 with SHA-256 (RFC 7518 §3.3), with an
+    /// `RSA` key.
+    Rs256,
+    /// `ML-DSA-44`: the smallest parameter set of FIPS 204, a post-quantum
+    /// signature, with an `AKP` key (RFC 9964).
+    MlDsa44,
+}
 
 /// Whether, and against what, a token's `aud` claim is checked.
 ///
@@ -102,10 +119,12 @@ pub enum Audience {
     NotValidated,
 }
 
-/// The rules a token's claims are checked against once its signature has
-/// verified: the issuer, the [`Audience`], the clock-skew leeway, and whether
-/// `nbf` is checked.
+/// The rules a token is checked against: the algorithms it may be signed
+/// with, and, once its signature has verified, the issuer, the [`Audience`],
+/// the clock-skew leeway, and whether `nbf` is checked.
 ///
+/// - The signature must be RS256, unless [`ClaimChecks::with_algorithms`]
+///   says otherwise.
 /// - `exp` and `iss` are always required; `aud` only under
 ///   [`Audience::Required`] ([`Audience::IfPresent`] checks it when it is
 ///   there). A token missing one is rejected ("a required claim is
@@ -152,6 +171,8 @@ pub struct ClaimChecks {
     integer_time_claims: bool,
     string_issuer: bool,
     access_token_type: bool,
+    /// In the enum's order, each once.
+    algorithms: Vec<SigningAlgorithm>,
 }
 
 impl ClaimChecks {
@@ -166,6 +187,7 @@ impl ClaimChecks {
             integer_time_claims: false,
             string_issuer: false,
             access_token_type: false,
+            algorithms: vec![SigningAlgorithm::Rs256],
         }
     }
 
@@ -279,6 +301,51 @@ impl ClaimChecks {
         self
     }
 
+    /// The algorithms a token may be signed with, in place of RS256 alone,
+    /// the default. An empty list refuses every token.
+    ///
+    /// **The published key decides, never the token.** The key set says what
+    /// each key is for: an `RSA` key fit for RS256 is for RS256, and an `AKP`
+    /// key whose `alg` is `ML-DSA-44` for that. A token is verified only when
+    /// its header names an algorithm in this list and a key under its `kid`
+    /// is for that same one. A header that names another is
+    /// [`AuthError::InvalidToken`] ("algorithm is not accepted").
+    ///
+    /// Applies wherever a token is verified against a fetched key set:
+    /// [`crate::JwksCache::verify_claims`] and [`Verifier`]'s `verify_bearer`
+    /// and `verify_bearer_claims`. The functions that take a `&JwkSet`
+    /// ([`Verifier::claims_with_jwks_checked`]) only ever verify RS256,
+    /// because jsonwebtoken's `JwkSet` cannot say that a key is an ML-DSA-44
+    /// one; they still refuse RS256 when this list leaves it out.
+    ///
+    /// # Moving a service from RS256 to ML-DSA-44
+    ///
+    /// 1. Accept both ([`ClaimChecks::with_slauth_algorithms`]) before the
+    ///    issuer signs any token for this service with ML-DSA-44.
+    /// 2. Once every token this service is sent, in every environment, is an
+    ///    ML-DSA-44 one, and the last RS256 one has expired, accept that
+    ///    alone: `with_algorithms([SigningAlgorithm::MlDsa44])`.
+    ///
+    /// **Only the second step protects a service** from someone who can forge
+    /// an RS256 signature: while RS256 is accepted, so is the forgery.
+    #[must_use]
+    pub fn with_algorithms(
+        mut self,
+        algorithms: impl IntoIterator<Item = SigningAlgorithm>,
+    ) -> ClaimChecks {
+        self.algorithms = algorithms.into_iter().collect();
+        self.algorithms.sort_unstable_by_key(|each| *each as u8);
+        self.algorithms.dedup();
+        self
+    }
+
+    /// [`ClaimChecks::with_algorithms`] with both algorithms slauth may sign
+    /// an access token with: RS256 and ML-DSA-44.
+    #[must_use]
+    pub fn with_slauth_algorithms(self) -> ClaimChecks {
+        self.with_algorithms([SigningAlgorithm::Rs256, SigningAlgorithm::MlDsa44])
+    }
+
     /// The `iss` a token must carry, exactly.
     pub fn issuer(&self) -> &str {
         &self.issuer
@@ -317,6 +384,17 @@ impl ClaimChecks {
         self.access_token_type
     }
 
+    /// The algorithms a token may be signed with
+    /// ([`ClaimChecks::with_algorithms`]), each once: RS256 alone unless
+    /// replaced.
+    pub fn algorithms(&self) -> &[SigningAlgorithm] {
+        &self.algorithms
+    }
+
+    fn accepts(&self, algorithm: SigningAlgorithm) -> bool {
+        self.algorithms.contains(&algorithm)
+    }
+
     /// [`Verifier::new`]'s rules, unchanged since before `ClaimChecks`
     /// existed: `aud` required and equal to `audience`, jsonwebtoken's 60 s
     /// leeway, and `nbf` not checked.
@@ -324,13 +402,18 @@ impl ClaimChecks {
         ClaimChecks::new(issuer, Audience::Required(audience.to_owned())).with_nbf_validation(false)
     }
 
-    /// The jsonwebtoken validation these rules come to.
+    /// The jsonwebtoken validation these rules come to, for a token it
+    /// verifies itself ([`ml_dsa::decode`] puts its own algorithm in).
     fn validation(&self) -> Validation {
         // `Validation::new(RS256)` pins the algorithm — an `alg: none` or
         // HS256 token (the classic "verify with the public key as an HMAC
         // secret" forgery) is rejected before the signature is even checked.
         // `exp` validation is on by default and stays on.
         let mut validation = Validation::new(Algorithm::RS256);
+        if !self.accepts(SigningAlgorithm::Rs256) {
+            // None: jsonwebtoken then refuses every token's algorithm.
+            validation.algorithms.clear();
+        }
         validation.set_issuer(&[&self.issuer]);
         validation.leeway = self.leeway.as_secs();
         validation.validate_nbf = self.validate_nbf;
@@ -357,28 +440,45 @@ impl ClaimChecks {
         validation
     }
 
-    /// Every check on a token whose signature `key` verifies: jsonwebtoken's
-    /// [`ClaimChecks::validation`], then, under [`Audience::IfPresent`],
-    /// [`audience_if_present`], then, when required,
-    /// [`time_claims_are_whole_seconds`], then, when required,
-    /// [`issuer_is_a_string`], then, when required, [`typed_access_token`].
+    /// Every check on a token jsonwebtoken verifies with `key`: its signature
+    /// and [`ClaimChecks::validation`], then [`ClaimChecks::after_decode`].
     fn claims<C: DeserializeOwned>(&self, token: &str, key: &DecodingKey) -> Result<C, AuthError> {
-        let claims = self.registered_claims(token, key)?;
-        if self.access_token_type && !typed_access_token(token) {
-            return Err(AuthError::InvalidToken(NOT_AN_ACCESS_TOKEN_TYPE.into()));
-        }
-        Ok(claims)
-    }
-
-    /// Every check of [`ClaimChecks::claims`] but the header's type.
-    fn registered_claims<C: DeserializeOwned>(
-        &self,
-        token: &str,
-        key: &DecodingKey,
-    ) -> Result<C, AuthError> {
         let claims = decode::<C>(token, key, &self.validation())
             .map(|data| data.claims)
             .map_err(|err| invalid_token(&err))?;
+        self.after_decode(token, || typed_access_token(token))?;
+        Ok(claims)
+    }
+
+    /// [`ClaimChecks::claims`] for an ML-DSA-44 token, whose own header has
+    /// `typ`: the same checks in the same order, the claims' by the same
+    /// code.
+    fn ml_dsa_claims<C: DeserializeOwned>(
+        &self,
+        token: &str,
+        key: &ml_dsa::PublicKey,
+        typ: Option<&str>,
+    ) -> Result<C, AuthError> {
+        let claims = ml_dsa::decode::<C>(token, key, self.validation())?;
+        self.after_decode(token, || typ.is_some_and(is_access_token_type))?;
+        Ok(claims)
+    }
+
+    /// Every check on a token whose signature and [`ClaimChecks::validation`]
+    /// have passed: under [`Audience::IfPresent`], [`audience_if_present`],
+    /// then, when required, [`time_claims_are_whole_seconds`], then, when
+    /// required, [`issuer_is_a_string`], then, when required, that the
+    /// token's own header types it as an access token (`typed`).
+    fn after_decode(&self, token: &str, typed: impl FnOnce() -> bool) -> Result<(), AuthError> {
+        self.registered_claims(token)?;
+        if self.access_token_type && !typed() {
+            return Err(AuthError::InvalidToken(NOT_AN_ACCESS_TOKEN_TYPE.into()));
+        }
+        Ok(())
+    }
+
+    /// Every check of [`ClaimChecks::after_decode`] but the header's type.
+    fn registered_claims(&self, token: &str) -> Result<(), AuthError> {
         if let Audience::IfPresent(audience) = &self.audience {
             if !audience_if_present(token, audience) {
                 return Err(invalid_token(&ErrorKind::InvalidAudience.into()));
@@ -388,7 +488,7 @@ impl ClaimChecks {
         // claims of the rules that are on only, never through a
         // `serde_json::Value`, which can change a value's JSON type.
         let registered = match (self.integer_time_claims, self.string_issuer) {
-            (false, false) => return Ok(claims),
+            (false, false) => return Ok(()),
             (true, false) => RegisteredClaims::read_token::<true, false>(token),
             (false, true) => RegisteredClaims::read_token::<false, true>(token),
             (true, true) => RegisteredClaims::read_token::<true, true>(token),
@@ -402,7 +502,7 @@ impl ClaimChecks {
         if self.string_issuer && !registered.issuer_is_string() {
             return Err(refused(NOT_A_STRING_ISSUER));
         }
-        Ok(claims)
+        Ok(())
     }
 }
 
@@ -662,7 +762,7 @@ impl<'de> Deserialize<'de> for JsonType {
 /// [`Audience::IfPresent`]'s rule, on the payload of a token jsonwebtoken has
 /// just verified, read again with its own payload decoding.
 fn audience_if_present(token: &str, audience: &str) -> bool {
-    /// The `aud` member, `null` included: `Some(Json::Other)` is not absent.
+    /// The `aud` member, `null` included: `Some(Json::Null)` is not absent.
     #[derive(Deserialize)]
     struct AudMember {
         #[serde(default, deserialize_with = "present")]
@@ -685,8 +785,8 @@ fn audience_if_present(token: &str, audience: &str) -> bool {
 }
 
 /// [`ClaimChecks::with_access_token_type`]'s rule, on the header of a token
-/// jsonwebtoken has just verified: `typ` present once, a JSON string, and
-/// `at+jwt` or `application/at+jwt` in any ASCII case.
+/// jsonwebtoken has just verified: `typ` present once, a JSON string, and an
+/// access token's ([`is_access_token_type`]).
 ///
 /// The header is read member by member rather than through jsonwebtoken's
 /// `Header`, which cannot tell a `typ` named twice from one named once.
@@ -738,11 +838,15 @@ fn typed_access_token(token: &str) -> bool {
         return false;
     };
     match serde_json::from_slice::<Typ>(&header_json) {
-        Ok(Typ(Some(typ))) => {
-            typ.eq_ignore_ascii_case("at+jwt") || typ.eq_ignore_ascii_case("application/at+jwt")
-        }
+        Ok(Typ(Some(typ))) => is_access_token_type(&typ),
         _ => false,
     }
+}
+
+/// Whether a header's `typ` is `at+jwt` or `application/at+jwt`, in any ASCII
+/// case.
+fn is_access_token_type(typ: &str) -> bool {
+    typ.eq_ignore_ascii_case("at+jwt") || typ.eq_ignore_ascii_case("application/at+jwt")
 }
 
 impl fmt::Debug for ClaimChecks {
@@ -755,6 +859,7 @@ impl fmt::Debug for ClaimChecks {
             .field("integer_time_claims", &self.integer_time_claims)
             .field("string_issuer", &self.string_issuer)
             .field("access_token_type", &self.access_token_type)
+            .field("algorithms", &self.algorithms)
             .finish()
     }
 }
@@ -861,7 +966,8 @@ impl Verifier {
     /// without an `aud` ([`Audience::NotValidated`]), a zero leeway, `nbf`
     /// checked. The signature side is [`Verifier::new`]'s, from the same
     /// code: RS256 only, a `kid` required, and only a key fit for RS256
-    /// signatures under it.
+    /// signatures under it, unless `checks` accept another algorithm
+    /// ([`ClaimChecks::with_algorithms`]).
     ///
     /// The [`JwksCache`] is constructed here, as [`Verifier::new`] does and
     /// for the same reason: no cache for one issuer can be paired with rules
@@ -940,9 +1046,10 @@ impl Verifier {
     /// This verifier with `policy` deciding what is checked before a token's
     /// key is looked up ([`ScreenPolicy::Basic`] by default, what every
     /// verifier has always done). [`ScreenPolicy::Strict`] refuses a
-    /// malformed, oversized, `crit`-bearing or non-RS256 token, or one with
-    /// an empty or oversized `kid`, before the lookup, so with no fetch and
-    /// never with an outage's error ([`crate::screen`]).
+    /// malformed, oversized or `crit`-bearing token, one signed with an
+    /// algorithm the verifier does not accept, or one with an empty or
+    /// oversized `kid`, before the lookup, so with no fetch and never with an
+    /// outage's error ([`crate::screen`]).
     #[must_use]
     pub fn screen(mut self, policy: ScreenPolicy) -> Verifier {
         self.screen = policy;
@@ -1036,8 +1143,9 @@ impl Verifier {
     /// same code: this verifier's [`ScreenPolicy`] ([`Verifier::screen`]; by
     /// default a header that parses and carries a `kid`, else
     /// [`AuthError::MalformedToken`] or [`AuthError::MissingKid`]), key
-    /// selection by `kid`, the RS256 signature, then this verifier's
-    /// [`ClaimChecks`] ([`Verifier::claim_checks`]): for a
+    /// selection by `kid`, the RS256 signature (or that of another algorithm
+    /// its checks accept: [`ClaimChecks::with_algorithms`]), then this
+    /// verifier's [`ClaimChecks`] ([`Verifier::claim_checks`]): for a
     /// [`Verifier::new`] verifier, `exp`, `iss` and `aud`, all three
     /// required. Over a cache that reports unusable keys
     /// ([`JwksCache::report_unusable_keys`]), a key is selected only if it
@@ -1059,16 +1167,11 @@ impl Verifier {
         &self,
         token: &str,
     ) -> Result<C, AuthError> {
-        let kid = kid_for_lookup(token, self.screen)?;
-
-        let jwks = self.inner.jwks.jwks_for_kid(&kid).await?;
-
-        let key = if self.inner.jwks.reports_unusable_keys() {
-            usable_key(&jwks, &kid)?
-        } else {
-            fit_key(&jwks, &kid)?
-        };
-        self.checks.claims(token, &key)
+        let screened = screened(token, self.screen, self.checks.algorithms())?;
+        self.inner
+            .jwks
+            .screened_claims(token, screened, &self.checks)
+            .await
     }
 
     /// The whole of verification, minus the network.
@@ -1122,8 +1225,9 @@ impl Verifier {
     /// Checks, in order: the set holds a key under `kid` that is fit for RS256
     /// signatures (an RSA key whose `alg`, `use` and `key_ops`, where present,
     /// allow it); the key is usable; RS256 signature (no other algorithm,
-    /// `none` and HS256 included); `exp` and, if `checks` says so, `nbf`,
-    /// with its leeway; `iss` equals its issuer exactly; under
+    /// `none` and HS256 included, and not RS256 either if `checks` leave it
+    /// out: [`ClaimChecks::with_algorithms`]); `exp` and, if `checks` says so,
+    /// `nbf`, with its leeway; `iss` equals its issuer exactly; under
     /// [`Audience::Required`], `aud` contains the audience, and under
     /// [`Audience::IfPresent`], a present `aud` does. `exp` and `iss` must be
     /// present, and `aud` under [`Audience::Required`]. Nothing about `email`
@@ -1142,6 +1246,102 @@ impl Verifier {
     ) -> Result<C, AuthError> {
         let key = fit_key(jwks, kid)?;
         checks.claims(token, &key)
+    }
+}
+
+/// Here and not beside the cache, which holds no policy: these are where a
+/// token, the fetched keys and the checks meet.
+impl JwksCache {
+    /// Verify `token` against this cache's keys and return its claims as `C`:
+    /// `screen` before the key lookup, the lookup, the signature, then
+    /// `checks`. [`Verifier::verify_bearer_claims`] for a consumer that holds
+    /// a cache and its checks itself, and the way for several `checks` (an
+    /// API's and an MCP endpoint's, say, one of them accepting an algorithm
+    /// the other does not) to share one cache.
+    ///
+    /// One thing is stricter than a [`Verifier`]: an empty `kid` is
+    /// [`AuthError::MissingKid`] under either screen, where a verifier's
+    /// [`ScreenPolicy::Basic`] looks an RS256 token's up.
+    ///
+    /// # Which refusal
+    ///
+    /// Under [`ClaimChecks::algorithms`] that hold ML-DSA-44, for a token
+    /// whose algorithm and published key disagree:
+    ///
+    /// | the token | refusal |
+    /// |---|---|
+    /// | its `alg` is not one `checks` accept | [`AuthError::InvalidToken`] (or [`AuthError::MalformedToken`] for one jsonwebtoken does not know), before any lookup |
+    /// | its `kid` has a usable key, but of another algorithm | [`AuthError::InvalidToken`] ("algorithm is not accepted"), with no refetch |
+    /// | its `kid` has no usable key of either kind | [`AuthError::UnknownKid`], or [`AuthError::Jwks`] for an RS256 token whose RSA key cannot be built; over a cache that reports unusable keys, [`AuthError::UnusableKey`] |
+    /// | its `kid` is in no set, or was retired | [`JwksCache::jwks_for_kid`]'s |
+    ///
+    /// Of several keys under one `kid`, the first usable one for the token's
+    /// algorithm verifies it. With RS256 alone, the default, every answer is
+    /// what it was before there was a choice.
+    ///
+    /// May fetch the issuer's JWKS; see [`crate::jwks`] for when, and for the
+    /// Tokio runtime it needs.
+    ///
+    /// ```no_run
+    /// # async fn example(http: reqwest::Client, token: &str)
+    /// # -> Result<(), stridelabs_auth::AuthError> {
+    /// use stridelabs_auth::{Audience, ClaimChecks, JwksCache, ScreenPolicy};
+    ///
+    /// let cache = JwksCache::new("https://auth.example.com/.well-known/jwks.json", http);
+    /// let checks = ClaimChecks::new(
+    ///     "https://auth.example.com",
+    ///     Audience::Required("my-service".into()),
+    /// )
+    /// .with_slauth_algorithms();
+    ///
+    /// let claims: serde_json::Value =
+    ///     cache.verify_claims(token, ScreenPolicy::Strict, &checks).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn verify_claims<C: DeserializeOwned>(
+        &self,
+        token: &str,
+        screen: ScreenPolicy,
+        checks: &ClaimChecks,
+    ) -> Result<C, AuthError> {
+        let screened = screened(token, screen, checks.algorithms())?;
+        if screened.kid().is_empty() {
+            return Err(AuthError::MissingKid);
+        }
+        self.screened_claims(token, screened, checks).await
+    }
+
+    /// The rest of [`JwksCache::verify_claims`], for a token already screened
+    /// under `checks`' algorithms.
+    async fn screened_claims<C: DeserializeOwned>(
+        &self,
+        token: &str,
+        screened: Screened,
+        checks: &ClaimChecks,
+    ) -> Result<C, AuthError> {
+        let accepts_ml_dsa = checks.accepts(SigningAlgorithm::MlDsa44);
+        let keys = self.keys_for_kid(screened.kid(), accepts_ml_dsa).await?;
+        // The key under the kid is for an algorithm the header does not name.
+        let another_algorithms = || invalid_token(&ErrorKind::InvalidAlgorithm.into());
+        match screened {
+            Screened::Jwt { kid } => {
+                if accepts_ml_dsa && !keys.has_rs256_key(&kid) && keys.ml_dsa_key(&kid).is_some() {
+                    return Err(another_algorithms());
+                }
+                let key = if self.reports_unusable_keys() {
+                    usable_key(&keys.set, &kid)?
+                } else {
+                    fit_key(&keys.set, &kid)?
+                };
+                checks.claims(token, &key)
+            }
+            Screened::MlDsa44 { kid, typ } => match keys.ml_dsa_key(&kid) {
+                Some(key) => checks.ml_dsa_claims(token, key, typ.as_deref()),
+                None if keys.has_rs256_key(&kid) => Err(another_algorithms()),
+                None => Err(AuthError::UnknownKid),
+            },
+        }
     }
 }
 

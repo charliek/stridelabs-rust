@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "slauth resource-server client for StrideLabs services: JWKS cache, RS256 access-token verification, slauth PAT validation, and personal-access-token hashing"
+description = "slauth resource-server client for StrideLabs services: JWKS cache, RS256 and ML-DSA-44 access-token verification, slauth PAT validation, and personal-access-token hashing"
 publish = false
 
 [features]
@@ -20,9 +20,9 @@ axum = ["dep:http"]
 # Note the name refers to that crate, NOT the `http` types crate above.
 http = ["dep:stridelabs-http", "dep:anyhow"]
 # `AssertionSigner`: this app's identity at slauth, as a signed client
-# assertion (`private_key_jwt`). Signs with aws-lc-rs, the crypto backend
-# jsonwebtoken already brings, so no crate joins the graph.
-client-assertion = ["dep:aws-lc-rs"]
+# assertion (`private_key_jwt`). Signs with aws-lc-rs, which the crate already
+# has, so no crate joins the graph.
+client-assertion = []
 # `Introspector` and `PatValidator::introspecting`: RFC 7662 introspection of
 # PATs as this app. serde_urlencoded, not reqwest's `form`, which is the same
 # encoder but makes a body the client could send twice. No TLS feature, as
@@ -54,6 +54,10 @@ serde_json = { workspace = true }
 # and a JWK's `n`/`e` for `JwksCache::report_unusable_keys`: jsonwebtoken's own
 # base64 (0.22, URL_SAFE_NO_PAD), so no crate joins the graph.
 base64 = { workspace = true }
+# Verifies ML-DSA-44 signatures, which jsonwebtoken cannot, and signs for
+# `client-assertion` and `test-support`: jsonwebtoken's own crypto backend, so
+# no crate joins the graph.
+aws-lc-rs = { workspace = true }
 sha2 = { workspace = true }
 rand = { workspace = true }
 thiserror = { workspace = true }
@@ -74,7 +78,6 @@ uuid = { workspace = true }
 http = { workspace = true, optional = true }
 stridelabs-http = { workspace = true, optional = true }
 anyhow = { workspace = true, optional = true }
-aws-lc-rs = { workspace = true, optional = true }
 serde_urlencoded = { workspace = true, optional = true }
 
 [dev-dependencies]
@@ -106,4 +109,10 @@ tracing-subscriber = { workspace = true }
 # default, and failing without STRIDELABS_TEST_ISSUER rather than skipping.
 [[test]]
 name = "live_issuer"
+required-features = ["test-support"]
+
+# The same against an issuer that signs access tokens with ML-DSA-44: a target
+# of its own, so that `--test live_issuer` keeps asking for no more than it did.
+[[test]]
+name = "live_issuer_ml_dsa"
 required-features = ["test-support"]

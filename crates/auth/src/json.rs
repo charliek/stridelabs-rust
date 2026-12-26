@@ -17,7 +17,8 @@ pub(crate) enum Json {
     Integer(u64),
     String(String),
     Array(Vec<Json>),
-    /// `null`, any other number, or an object: never part of a verdict.
+    Null,
+    /// Any other number, or an object: never part of a verdict.
     Other,
 }
 
@@ -76,7 +77,7 @@ impl<'de> Deserialize<'de> for Json {
             }
 
             fn visit_unit<E>(self) -> Result<Json, E> {
-                Ok(Json::Other)
+                Ok(Json::Null)
             }
 
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Json, A::Error> {
