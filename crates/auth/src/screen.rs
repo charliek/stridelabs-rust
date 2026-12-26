@@ -22,11 +22,13 @@ use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde::Deserialize;
 
 use crate::error::AuthError;
+use crate::ml_dsa;
+use crate::verify::SigningAlgorithm;
 
 /// The longest token [`ScreenPolicy::Strict`] looks at, in bytes: 16 KiB.
 /// An access token from slauth is about 1–2 KiB, its RS256 signature
-/// alone 342 characters; a longer one is refused before anything in it is
-/// decoded.
+/// alone 342 characters (an ML-DSA-44 one is 3,227, so about 4 KiB); a longer
+/// one is refused before anything in it is decoded.
 pub const MAX_TOKEN_BYTES: usize = 16 * 1024;
 
 /// The longest `kid` [`ScreenPolicy::Strict`] looks up, in bytes. slauth's
@@ -47,6 +49,12 @@ pub enum ScreenPolicy {
     /// [`AuthError::MalformedToken`]; and it must carry a `kid`, else
     /// [`AuthError::MissingKid`]. Anything else wrong with the token is
     /// found after the key lookup, which may fetch the issuer's set.
+    ///
+    /// Two things are checked as well where the algorithms accepted are not
+    /// RS256 alone ([`crate::ClaimChecks::with_algorithms`]): an `alg` that
+    /// is not one of them is [`AuthError::InvalidToken`] ("algorithm is not
+    /// accepted"), and an ML-DSA-44 token's header is read strictly (below)
+    /// and must name a `kid` that is not empty.
     #[default]
     Basic,
     /// Everything [`ScreenPolicy::Basic`] checks and more, all before the
@@ -60,7 +68,7 @@ pub enum ScreenPolicy {
     /// | a header jsonwebtoken parses | [`AuthError::MalformedToken`] |
     /// | no `crit` header parameter, whatever its value (`[]` and `null` included) | [`AuthError::InvalidToken`] |
     /// | a payload that is UTF-8 throughout and a JSON object (its members are not read here) | [`AuthError::MalformedToken`] |
-    /// | `alg` RS256 | [`AuthError::InvalidToken`] ("algorithm is not accepted") |
+    /// | `alg` RS256, or another algorithm the verifier accepts | [`AuthError::InvalidToken`] ("algorithm is not accepted") |
     /// | a `kid`, not empty | [`AuthError::MissingKid`] |
     /// | a `kid` of at most [`MAX_KID_BYTES`] | [`AuthError::InvalidToken`] |
     ///
@@ -72,6 +80,11 @@ pub enum ScreenPolicy {
     /// not support, this crate supports none, and `[]` and `null` are not
     /// valid `crit` values either. The refusal's reason (a fixed phrase,
     /// nothing from the token) is logged at `debug`.
+    ///
+    /// **An ML-DSA-44 token's header**, where that algorithm is accepted, is
+    /// read by this crate, since jsonwebtoken cannot: `alg`, `kid` and `typ`
+    /// strings (a `null` `kid` or `typ` is an absent one), no member named
+    /// twice, and no `crit` under either policy.
     Strict,
 }
 
@@ -101,28 +114,100 @@ pub enum ScreenPolicy {
 /// // The basic screen reads the header alone, which parses and names a kid.
 /// assert!(screen::check(token, ScreenPolicy::Basic).is_ok());
 /// ```
+///
+/// This is the screen of a verifier that accepts RS256 alone, the default.
+/// [`check_with`] takes the algorithms.
 pub fn check(token: &str, policy: ScreenPolicy) -> Result<(), AuthError> {
-    kid_for_lookup(token, policy).map(|_kid| ())
+    check_with(token, policy, &[SigningAlgorithm::Rs256])
 }
 
-/// `token`'s `kid`, if `policy` lets it through to the key lookup: the one
-/// implementation of the screen, behind both [`check`] and the verifier.
-pub(crate) fn kid_for_lookup(token: &str, policy: ScreenPolicy) -> Result<String, AuthError> {
-    match policy {
-        ScreenPolicy::Basic => {
-            let header = decode_header(token).map_err(|_| AuthError::MalformedToken)?;
-            header.kid.ok_or(AuthError::MissingKid)
+/// [`check`] for a verifier that accepts `algorithms`
+/// ([`crate::ClaimChecks::algorithms`]).
+pub fn check_with(
+    token: &str,
+    policy: ScreenPolicy,
+    algorithms: &[SigningAlgorithm],
+) -> Result<(), AuthError> {
+    screened(token, policy, algorithms).map(|_screened| ())
+}
+
+/// A token its screen let through to the key lookup.
+#[derive(Debug)]
+pub(crate) enum Screened {
+    /// jsonwebtoken reads its header, and is what verifies it.
+    Jwt { kid: String },
+    /// An ML-DSA-44 token, and what a verdict needs of its own header.
+    MlDsa44 { kid: String, typ: Option<String> },
+}
+
+impl Screened {
+    pub(crate) fn kid(&self) -> &str {
+        match self {
+            Screened::Jwt { kid } | Screened::MlDsa44 { kid, .. } => kid,
         }
-        ScreenPolicy::Strict => strict(token).map_err(|(reason, err)| {
+    }
+}
+
+const CRIT: &str = "critical header parameters are not supported";
+const ALGORITHM: &str = "algorithm is not accepted";
+
+/// `token`, if `policy` lets it through to the key lookup of a verifier that
+/// accepts `algorithms`: the one implementation of the screen, behind
+/// [`check`], [`check_with`] and the verifier.
+pub(crate) fn screened(
+    token: &str,
+    policy: ScreenPolicy,
+    algorithms: &[SigningAlgorithm],
+) -> Result<Screened, AuthError> {
+    match policy {
+        ScreenPolicy::Basic => basic(token, algorithms),
+        ScreenPolicy::Strict => strict(token, algorithms).map_err(|(reason, err)| {
             tracing::debug!(reason, "bearer token refused before the key lookup");
             err
         }),
     }
 }
 
+/// Whether a header jsonwebtoken reads names an algorithm in `algorithms`:
+/// the one of them it knows is RS256.
+fn accepts(algorithms: &[SigningAlgorithm], header: &Header) -> bool {
+    header.alg == Algorithm::RS256 && algorithms.contains(&SigningAlgorithm::Rs256)
+}
+
+/// [`ScreenPolicy::Basic`]'s checks.
+fn basic(token: &str, algorithms: &[SigningAlgorithm]) -> Result<Screened, AuthError> {
+    let invalid = |reason: &str| AuthError::InvalidToken(reason.to_owned());
+
+    if algorithms.contains(&SigningAlgorithm::MlDsa44) {
+        if let Some(header) = ml_dsa::Header::of(token) {
+            if header.crit {
+                return Err(invalid(CRIT));
+            }
+            return match header.kid {
+                Some(kid) if !kid.is_empty() => Ok(Screened::MlDsa44 {
+                    kid,
+                    typ: header.typ,
+                }),
+                _ => Err(AuthError::MissingKid),
+            };
+        }
+    }
+    let header = decode_header(token).map_err(|_| AuthError::MalformedToken)?;
+    // With RS256 alone, any other algorithm is refused where it always was:
+    // after the key lookup.
+    if algorithms != [SigningAlgorithm::Rs256] && !accepts(algorithms, &header) {
+        return Err(invalid(ALGORITHM));
+    }
+    let kid = header.kid.ok_or(AuthError::MissingKid)?;
+    Ok(Screened::Jwt { kid })
+}
+
 /// [`ScreenPolicy::Strict`]'s checks, in its table's order; a refusal comes
 /// with its reason for the log line.
-fn strict(token: &str) -> Result<String, (&'static str, AuthError)> {
+fn strict(
+    token: &str,
+    algorithms: &[SigningAlgorithm],
+) -> Result<Screened, (&'static str, AuthError)> {
     let malformed = |reason| (reason, AuthError::MalformedToken);
     let invalid = |reason: &'static str| (reason, AuthError::InvalidToken(reason.to_owned()));
 
@@ -148,17 +233,28 @@ fn strict(token: &str) -> Result<String, (&'static str, AuthError)> {
     ) else {
         return Err(malformed("a segment that is not unpadded base64url"));
     };
-    // `decode_header`'s own parse, on the bytes decoded above: jsonwebtoken
-    // refuses a header whose `alg` it does not know, `none` included.
-    let header: Header =
-        serde_json::from_slice(&header_json).map_err(|_| malformed("not a JWT header"))?;
-    // `Header::crit` cannot tell `"crit": null` from no `crit`; the member
-    // can. (The header just parsed, so it is a JSON object.)
-    let has_crit =
-        serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&header_json)
-            .map_or(true, |members| members.contains_key("crit"));
+    let ml_dsa = algorithms
+        .contains(&SigningAlgorithm::MlDsa44)
+        .then(|| ml_dsa::Header::read(&header_json))
+        .flatten();
+    let (accepted, has_crit, kid, ml_dsa_typ) = match ml_dsa {
+        Some(header) => (true, header.crit, header.kid, Some(header.typ)),
+        None => {
+            // `decode_header`'s own parse, on the bytes decoded above:
+            // jsonwebtoken refuses a header whose `alg` it does not know,
+            // `none` included.
+            let header: Header =
+                serde_json::from_slice(&header_json).map_err(|_| malformed("not a JWT header"))?;
+            // `Header::crit` cannot tell `"crit": null` from no `crit`; the
+            // member can. (The header just parsed, so it is a JSON object.)
+            let has_crit =
+                serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&header_json)
+                    .map_or(true, |members| members.contains_key("crit"));
+            (accepts(algorithms, &header), has_crit, header.kid, None)
+        }
+    };
     if has_crit {
-        return Err(invalid("critical header parameters are not supported"));
+        return Err(invalid(CRIT));
     }
     // UTF-8 first, and whole: skipping the members below does not validate
     // the strings it skips, and JSON text is UTF-8 (RFC 8259 §8.1).
@@ -168,14 +264,17 @@ fn strict(token: &str) -> Result<String, (&'static str, AuthError)> {
     if serde_json::from_str::<JsonObject>(payload_text).is_err() {
         return Err(malformed("a payload that is not a JSON object"));
     }
-    if header.alg != Algorithm::RS256 {
-        return Err(invalid("algorithm is not accepted"));
+    if !accepted {
+        return Err(invalid(ALGORITHM));
     }
-    match header.kid {
+    match kid {
         None => Err(("no kid", AuthError::MissingKid)),
         Some(kid) if kid.is_empty() => Err(("an empty kid", AuthError::MissingKid)),
         Some(kid) if kid.len() > MAX_KID_BYTES => Err(invalid("key id is too long")),
-        Some(kid) => Ok(kid),
+        Some(kid) => Ok(match ml_dsa_typ {
+            Some(typ) => Screened::MlDsa44 { kid, typ },
+            None => Screened::Jwt { kid },
+        }),
     }
 }
 

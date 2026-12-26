@@ -2,7 +2,8 @@
 //!
 //! [`McpVerifier`] accepts two kinds of bearer credential:
 //!
-//! - **slauth RS256 JWTs**, verified against slauth's JWKS with the
+//! - **slauth JWTs**, RS256 (and ML-DSA-44, through
+//!   [`ClaimChecks::with_algorithms`]), verified against slauth's JWKS with the
 //!   **audience = the canonical MCP resource URL** — not the app's REST
 //!   audience. An MCP connector's token is minted for the resource it named
 //!   (RFC 8707), so a REST token is refused here and an MCP token is refused
@@ -317,8 +318,9 @@ impl McpVerifier {
 
     /// This verifier with `policy` deciding what is checked before a JWT's
     /// key is looked up ([`Verifier::screen`]; [`ScreenPolicy::Basic`] by
-    /// default). [`ScreenPolicy::Strict`] refuses a malformed or non-RS256
-    /// token before any JWKS fetch, so never with an outage's `503`.
+    /// default). [`ScreenPolicy::Strict`] refuses a malformed token, or one
+    /// signed with an algorithm the claim checks do not accept, before any
+    /// JWKS fetch, so never with an outage's `503`.
     #[must_use]
     pub fn screen(mut self, policy: ScreenPolicy) -> McpVerifier {
         self.jwt = self.jwt.screen(policy);
@@ -380,8 +382,8 @@ impl McpVerifier {
 
     /// Verify a bearer credential (the part after `Bearer `).
     ///
-    /// For a JWT: everything stridelabs-auth checks (an RS256-fit key under
-    /// the `kid`, the signature, `exp`, `iss`, `aud`, and `nbf` where the
+    /// For a JWT: everything stridelabs-auth checks (a key under the `kid` fit
+    /// for the token's algorithm, one the claim checks accept, the signature, `exp`, `iss`, `aud`, and `nbf` where the
     /// claim checks say so, and the header's `typ` under
     /// [`McpVerifier::with_access_token_type`]), then a non-empty `sub`.
     /// Scopes come from `scope` (a space-separated string) and `scp` (an
@@ -474,7 +476,8 @@ mod tests {
 
     use base64::Engine as _;
     use serde_json::{json, Value};
-    use stridelabs_auth::test_support::{TestClaims, TestKey};
+    use stridelabs_auth::test_support::{MlDsaTestKey, TestClaims, TestKey};
+    use stridelabs_auth::SigningAlgorithm;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -515,6 +518,98 @@ mod tests {
             format!("{}/jwks", server.uri()),
             reqwest::Client::new(),
         )
+    }
+
+    /// An issuer that signs with both RS256 and ML-DSA-44.
+    async fn ml_dsa_issuer() -> MockServer {
+        let jwks = MlDsaTestKey::primary().jwks_json_with(TestKey::primary());
+        issuer(ResponseTemplate::new(200).set_body_raw(jwks, "application/json")).await
+    }
+
+    /// A verifier under `checks`, with a cache of its own over `server`.
+    fn checked(server: &MockServer, checks: ClaimChecks) -> McpVerifier {
+        let cache = JwksCache::new(format!("{}/jwks", server.uri()), reqwest::Client::new())
+            .report_unusable_keys(true);
+        McpVerifier::with_cache(&resource(), checks, cache).expect("the resource's own checks")
+    }
+
+    /// Opting in is the claim checks'; a verifier that has not refuses an
+    /// ML-DSA-44 token as the malformed token it always was. Either algorithm
+    /// gives the same principal, and the resource's rules hold for both.
+    #[tokio::test]
+    async fn an_ml_dsa_token_is_accepted_only_where_the_checks_say_so() {
+        let server = ml_dsa_issuer().await;
+        let checks = || resource().claim_checks().with_access_token_type(true);
+        let default = checked(&server, checks());
+        let both = checked(&server, checks().with_slauth_algorithms());
+        let ml_dsa_only = checked(
+            &server,
+            checks().with_algorithms([SigningAlgorithm::MlDsa44]),
+        );
+        let ml_dsa = MlDsaTestKey::primary().mint(&mcp_claims().build());
+        let rs256 = TestKey::primary().mint_with_typ(Some("at+jwt"), &mcp_claims().build());
+
+        let expected = default.verify(&rs256).await.expect("RS256");
+        assert_eq!(both.verify(&rs256).await, Ok(expected.clone()));
+        assert_eq!(both.verify(&ml_dsa).await, Ok(expected.clone()));
+        assert_eq!(ml_dsa_only.verify(&ml_dsa).await, Ok(expected));
+        let malformed = Err(VerifyError::invalid("malformed token"));
+        assert_eq!(default.verify(&ml_dsa).await, malformed);
+        assert_eq!(verifier(&server).verify(&ml_dsa).await, malformed, "new");
+        for (case, token, reason) in [
+            (
+                "the REST API's audience",
+                MlDsaTestKey::primary().mint(&TestClaims::new(ISSUER, "parcel").build()),
+                "token rejected: audience is not accepted",
+            ),
+            (
+                "typed JWT",
+                MlDsaTestKey::primary().mint_with_typ(Some("JWT"), &mcp_claims().build()),
+                "token rejected: token type is not accepted",
+            ),
+            (
+                "no subject",
+                MlDsaTestKey::primary().mint(&mcp_claims().subject("").build()),
+                "token is missing a subject claim",
+            ),
+        ] {
+            let got = both.verify(&token).await;
+            assert_eq!(got, Err(VerifyError::invalid(reason)), "{case}");
+        }
+    }
+
+    /// A token that names one algorithm and a key of the other is the
+    /// caller's fault, a 401, never the 503 an outage gets; so is one off the
+    /// list while the issuer is down, under either screen.
+    #[tokio::test]
+    async fn an_algorithm_mismatch_is_invalid_and_never_an_outage() {
+        let refused = Err(VerifyError::invalid(
+            "token rejected: algorithm is not accepted",
+        ));
+        let server = ml_dsa_issuer().await;
+        let both = checked(&server, resource().claim_checks().with_slauth_algorithms());
+        let claims = mcp_claims().build();
+        let (rsa, ml_dsa) = (TestKey::primary(), MlDsaTestKey::primary());
+        for token in [
+            rsa.mint_with_kid(ml_dsa.kid(), &claims),
+            ml_dsa.mint_with_kid(rsa.kid(), &claims),
+        ] {
+            assert_eq!(both.verify(&token).await, refused);
+        }
+
+        let server = issuer(ResponseTemplate::new(503)).await;
+        let ml_dsa_only = checked(
+            &server,
+            resource()
+                .claim_checks()
+                .with_algorithms([SigningAlgorithm::MlDsa44]),
+        );
+        for screen in [ScreenPolicy::Basic, ScreenPolicy::Strict] {
+            let verifier = ml_dsa_only.clone().screen(screen);
+            assert_eq!(verifier.verify(&rsa.mint(&claims)).await, refused);
+        }
+        let outage = ml_dsa_only.verify(&ml_dsa.mint(&claims)).await;
+        assert!(matches!(outage, Err(VerifyError::Unavailable(_))));
     }
 
     fn mcp_claims() -> TestClaims {

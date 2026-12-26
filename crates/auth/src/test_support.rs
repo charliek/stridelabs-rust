@@ -1,8 +1,8 @@
 //! Offline token minting for tests (feature `test-support`).
 //!
-//! Everything here signs with one of **two throwaway RSA keypairs committed
-//! to this repository**. Neither is a secret and neither must ever be trusted
-//! anywhere: see
+//! Everything here signs with one of **two throwaway RSA keypairs and two
+//! throwaway ML-DSA-44 ones committed to this repository**. None is a secret
+//! and none must ever be trusted anywhere: see
 //! `crates/auth/testdata/README.md`. The feature gate exists to keep these
 //! keys — and the ability to mint a token that this crate will accept — out of
 //! a production build's API surface.
@@ -27,9 +27,16 @@
 //!
 //! To exercise the network path too, serve [`TestKey::jwks_json`] from a
 //! wiremock server and point a [`crate::SlauthConfig`]'s `jwks_url` at it.
+//!
+//! [`MlDsaTestKey`] is [`TestKey`]'s sibling for a service that accepts
+//! ML-DSA-44 ([`crate::ClaimChecks::with_algorithms`]). Its tokens verify only
+//! through a key set served to a [`crate::JwksCache`].
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use aws_lc_rs::signature::{KeyPair as _, PqdsaKeyPair, ML_DSA_44_SIGNING};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
 use jsonwebtoken::jwk::JwkSet;
 use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
 use serde::Serialize;
@@ -145,6 +152,140 @@ impl TestKey {
         let key =
             EncodingKey::from_rsa_pem(self.pem.as_bytes()).expect("committed test key parses");
         encode(&header, claims, &key).expect("signing a test token cannot fail")
+    }
+}
+
+/// One of the committed ML-DSA-44 test keypairs: [`TestKey`]'s sibling for the
+/// tokens [`crate::SigningAlgorithm::MlDsa44`] is about.
+///
+/// ```
+/// use stridelabs_auth::test_support::{MlDsaTestKey, TestClaims, TestKey};
+///
+/// // What an issuer that signs with both publishes: serve it to the service
+/// // under test in place of `TestKey::jwks_json`.
+/// let jwks = MlDsaTestKey::primary().jwks_json_with(TestKey::primary());
+/// // A token the service must accept once it accepts ML-DSA-44...
+/// let claims = TestClaims::new("https://auth.test", "my-service").build();
+/// let good = MlDsaTestKey::primary().mint(&claims);
+/// // ...and one it must refuse: signed by a key the issuer never published.
+/// let bad = MlDsaTestKey::secondary().mint_with_kid(MlDsaTestKey::primary().kid(), &claims);
+/// # assert!(jwks.contains("ML-DSA-44") && good != bad);
+/// ```
+#[derive(Debug, Clone, Copy)]
+pub struct MlDsaTestKey {
+    /// The private key, as RFC 9964 writes one: FIPS 204's 32-byte seed.
+    seed: [u8; 32],
+    kid: &'static str,
+}
+
+impl MlDsaTestKey {
+    /// The key a test should reach for by default.
+    pub fn primary() -> MlDsaTestKey {
+        MlDsaTestKey {
+            seed: [0x5A; 32],
+            kid: "stridelabs-test-ml-dsa-key-1",
+        }
+    }
+
+    /// A second, unrelated keypair, for a signature made by the wrong key
+    /// and for a rotation, as [`TestKey::secondary`] is.
+    pub fn secondary() -> MlDsaTestKey {
+        MlDsaTestKey {
+            seed: [0xA5; 32],
+            kid: "stridelabs-test-ml-dsa-key-2",
+        }
+    }
+
+    /// The `kid` [`MlDsaTestKey::mint`] stamps on its tokens.
+    pub fn kid(&self) -> &'static str {
+        self.kid
+    }
+
+    /// This key's public half as a JWK (RFC 9964 §3), for a key set of the
+    /// test's own making.
+    ///
+    /// There is no `JwkSet` form, as [`TestKey::jwks`] has: jsonwebtoken's
+    /// type loses the `alg` that says what this key is for.
+    pub fn jwk(&self) -> Value {
+        json!({
+            "kty": "AKP",
+            "alg": "ML-DSA-44",
+            "use": "sig",
+            "kid": self.kid,
+            "pub": URL_SAFE_NO_PAD.encode(self.keypair().public_key()),
+        })
+    }
+
+    /// This key's public half as JWKS JSON text, the body to serve from a
+    /// mock issuer endpoint.
+    pub fn jwks_json(&self) -> String {
+        json!({ "keys": [self.jwk()] }).to_string()
+    }
+
+    /// [`MlDsaTestKey::jwks_json`] with `rsa`'s key listed first, as an
+    /// issuer that signs with both algorithms publishes them.
+    pub fn jwks_json_with(&self, rsa: TestKey) -> String {
+        let mut set: Value =
+            serde_json::from_str(rsa.jwks_json).expect("committed test JWKS is valid");
+        set["keys"]
+            .as_array_mut()
+            .expect("a JWKS holds a keys array")
+            .push(self.jwk());
+        set.to_string()
+    }
+
+    /// Sign `claims` as an ML-DSA-44 JWT carrying this key's `kid`, typed
+    /// `at+jwt`. (An RS256 [`TestKey::mint`] writes `JWT`.)
+    pub fn mint<T: Serialize>(&self, claims: &T) -> String {
+        self.mint_with_kid(self.kid, claims)
+    }
+
+    /// As [`MlDsaTestKey::mint`], but stamps a `kid` of the caller's
+    /// choosing, including one that names a *different* key.
+    pub fn mint_with_kid<T: Serialize>(&self, kid: &str, claims: &T) -> String {
+        self.mint_with_kid_and_typ(kid, Some("at+jwt"), claims)
+    }
+
+    /// As [`MlDsaTestKey::mint`], with the header's `typ` set to `typ`, or
+    /// left out for `None`.
+    pub fn mint_with_typ<T: Serialize>(&self, typ: Option<&str>, claims: &T) -> String {
+        self.mint_with_kid_and_typ(self.kid, typ, claims)
+    }
+
+    /// [`MlDsaTestKey::mint_with_kid`] and [`MlDsaTestKey::mint_with_typ`] at
+    /// once.
+    pub fn mint_with_kid_and_typ<T: Serialize>(
+        &self,
+        kid: &str,
+        typ: Option<&str>,
+        claims: &T,
+    ) -> String {
+        let mut header = json!({ "alg": "ML-DSA-44", "kid": kid });
+        if let Some(typ) = typ {
+            header["typ"] = json!(typ);
+        }
+        let claims = serde_json::to_vec(claims).expect("test claims serialize");
+        self.mint_raw(&header.to_string(), &claims)
+    }
+
+    /// A token over exactly this header and payload, neither parsed nor
+    /// checked, for a shape the others cannot write (a member named twice, a
+    /// payload that is not UTF-8).
+    pub fn mint_raw(&self, header_json: &str, payload: &[u8]) -> String {
+        let signed = format!(
+            "{}.{}",
+            URL_SAFE_NO_PAD.encode(header_json),
+            URL_SAFE_NO_PAD.encode(payload)
+        );
+        let mut signature = vec![0; ML_DSA_44_SIGNING.signature_len()];
+        self.keypair()
+            .sign(signed.as_bytes(), &mut signature)
+            .expect("signing a test token cannot fail");
+        format!("{signed}.{}", URL_SAFE_NO_PAD.encode(signature))
+    }
+
+    fn keypair(&self) -> PqdsaKeyPair {
+        PqdsaKeyPair::from_seed(&ML_DSA_44_SIGNING, &self.seed).expect("a 32-byte seed is a key")
     }
 }
 

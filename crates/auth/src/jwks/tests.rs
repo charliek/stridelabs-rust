@@ -91,6 +91,15 @@ async fn an_attempt_taking(cache: &JwksCache, flight: Duration) -> Result<Arc<Jw
     lookup.await
 }
 
+/// A fetch that found the primary test key set.
+fn primary_published() -> Published {
+    Published {
+        set: TestKey::primary().jwks(),
+        unusable: HashMap::new(),
+        ml_dsa: HashMap::new(),
+    }
+}
+
 fn multi_thread_runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -112,6 +121,7 @@ impl JwksCache {
             cached: Some(Fetched {
                 set: Arc::new(set),
                 unusable: Arc::default(),
+                ml_dsa: Arc::default(),
                 fetched_at: now,
                 id: u64::MAX,
             }),
@@ -457,6 +467,7 @@ fn run_row(row: &Row) -> &'static str {
                     .into_iter()
                     .collect(),
             ),
+            ml_dsa: Arc::default(),
             fetched_at: ago(age),
             id: 0,
         }),
@@ -471,7 +482,12 @@ fn run_row(row: &Row) -> &'static str {
         seen: Seen(row.seen.iter().map(|kid| (*kid).to_owned()).collect()),
         ..State::default()
     };
-    kind(&decide(&state, row.kid, now, &row.tuning, row.report))
+    let report = if row.report {
+        Report::NoRs256Key
+    } else {
+        Report::Nothing
+    };
+    kind(&decide(&state, row.kid, now, &row.tuning, report))
 }
 
 #[test]
@@ -1867,14 +1883,14 @@ async fn a_stale_guard_never_clears_or_charges_a_newer_reservation() {
         assert_eq!(state.last_end, ended, "nor stamped its end");
         assert!(state.cached.is_none(), "nor cached anything");
     }
-    stale().complete(Ok((TestKey::primary().jwks(), HashMap::new())));
+    stale().complete(Ok(primary_published()));
     assert!(
         cache.inner.state().cached.is_none(),
         "a stale success caches nothing"
     );
 
     // Attempt 1's own guard finishes it.
-    guard(1, second.sender).complete(Ok((TestKey::primary().jwks(), HashMap::new())));
+    guard(1, second.sender).complete(Ok(primary_published()));
     let state = cache.inner.state();
     assert!(state.in_flight.is_none());
     assert_eq!(state.failures, 0);

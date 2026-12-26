@@ -52,7 +52,8 @@ pub enum AuthError {
     /// ([`crate::MIN_REFETCH_INTERVAL`] at the defaults; see [`crate::jwks`]),
     /// one that lacks a kid an earlier fetched set held (a retired key) — or
     /// names only keys unfit for RS256 signatures: not RSA, or an `alg`,
-    /// `use` or `key_ops` that says otherwise (an encryption key, say). Only
+    /// `use` or `key_ops` that says otherwise (an encryption key, say), and
+    /// for ML-DSA-44 ones too, where the checks accept that. Only
     /// a set inside its TTL gives this verdict; without one the answer is
     /// [`AuthError::Jwks`].
     #[error("token signed by an unknown key")]
@@ -92,8 +93,10 @@ pub enum AuthError {
     /// Only from a [`crate::JwksCache`] built with
     /// [`report_unusable_keys(true)`](crate::JwksCache::report_unusable_keys):
     /// the issuer's key set, inside its TTL, holds the token's `kid`, but no
-    /// key under it can verify an RS256 signature, for the reason given (that
-    /// of the first key under the kid). It is refused before any signature
+    /// key under it can verify an RS256 signature (nor an ML-DSA-44 one, where
+    /// the checks accept that), for the reason given: that of the first key
+    /// under the kid, as an RS256 key, so a broken ML-DSA-44 key is
+    /// [`UnusableReason::NotRsa`]. It is refused before any signature
     /// check, after at most one refetch per refetch floor (see
     /// [`crate::jwks`]).
     ///

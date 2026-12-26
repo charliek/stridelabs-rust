@@ -14,7 +14,8 @@ The app writes its tools as an rmcp `ServerHandler`. This crate supplies:
 - **`metadata_router`**: the RFC 9728 protected-resource metadata document at
   both origin-root well-known paths (one resource per origin: the bare path
   can only name one).
-- **`McpVerifier`**: slauth RS256 JWTs with **audience = the resource URL**
+- **`McpVerifier`**: slauth JWTs (RS256; ML-DSA-44 where the claim checks
+  accept it) with **audience = the resource URL**
   (scopes from `scope` and `scp`; opt-in, the REST API's claim rules,
   `scope`-over-`scp` precedence and `typ: at+jwt`), plus app-verified credentials
   selected by prefix (`CredentialVerifier`: slauth `slp_live_` PATs, the
@@ -202,6 +203,12 @@ construction. Then: `sub` non-empty; scopes = the union of `scope` and
 `scp`, either a space-separated string or an array; `client_id` from
 `client_id`, else `azp`; `email` and `name` optional (empty = absent).
 `Principal`'s `Debug` never prints the email or name.
+
+ML-DSA-44 access tokens are opt-in, through the claim checks:
+`McpVerifier::with_cache(&resource, resource.claim_checks().with_slauth_algorithms(), cache)`.
+stridelabs-auth's README ("ML-DSA-44") says when to accept both, and that only
+dropping RS256 protects an endpoint. An app's REST API and its MCP endpoint can
+opt in at different times.
 
 `McpVerifier::new` keeps `Verifier::new`'s time rules: a 60 s leeway on
 `exp`, `nbf` not checked. Three opt-ins, all off by default:

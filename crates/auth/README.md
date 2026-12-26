@@ -1,7 +1,7 @@
 # stridelabs-auth
 
 The resource-server half of slauth, the StrideLabs auth service: verify the
-RS256 access tokens slauth issues — or, through
+access tokens slauth issues (RS256, and ML-DSA-44 where a service opts in) — or, through
 `Verifier::for_issuer`, another issuer's, under claim rules you choose — and
 hash the personal access tokens a service issues for itself.
 
@@ -25,9 +25,9 @@ none** (see "The tokio runtime" below).
 |---|---|---|
 | `axum` | off | `bearer_token(&Parts)`, via the `http` types crate |
 | `http` | off | `From<AuthError> for stridelabs_http::AppError` |
-| `client-assertion` | off | `AssertionSigner`: this app's identity at slauth, as signed `private_key_jwt` client assertions, via `aws-lc-rs` (already in the graph through jsonwebtoken) |
+| `client-assertion` | off | `AssertionSigner`: this app's identity at slauth, as signed `private_key_jwt` client assertions |
 | `introspection` | off | `Introspector` and `PatValidator::introspecting`: slauth PATs by RFC 7662 introspection, as this app. Implies `client-assertion`; adds `serde_urlencoded` |
-| `test-support` | off | `test_support` — offline JWT minting against two committed throwaway keypairs |
+| `test-support` | off | `test_support` — offline JWT minting against committed throwaway keypairs, two RSA and two ML-DSA-44 |
 
 Two of those names are unavoidably confusing, so: **`http` means the
 *stridelabs-http* crate** (the house `AppError`), while `axum` is what pulls
@@ -52,8 +52,9 @@ in your graph: rustls `ring` from something else (redis-rs `tls-rustls`, sqlx
 panic. CI's "Guard: stridelabs-auth pulls no rustls" keeps rustls out of this
 crate's graph.
 
-**One JWT crypto backend: aws-lc-rs.** The crate's `jsonwebtoken` (11) uses
-its `aws_lc_rs` backend, and that binds your whole graph, not just this crate:
+**One JWT crypto backend: aws-lc-rs.** The crate uses it directly, for
+ML-DSA-44 signatures and to sign, and its `jsonwebtoken` (11) uses its
+`aws_lc_rs` backend. That binds your whole graph, not just this crate:
 jsonwebtoken picks its backend from crate features at runtime, Cargo unifies
 those features across your graph, and with both `aws_lc_rs` and `rust_crypto`
 on (or neither) it compiles cleanly and then panics at the first sign or
@@ -263,11 +264,12 @@ if claims.sub.is_empty() {
 }
 ```
 
-`ClaimChecks::new(issuer, audience)` holds the claim rules, applied after
-the signature:
+`ClaimChecks::new(issuer, audience)` holds the signature algorithms accepted
+and the claim rules, applied after the signature:
 
 | Rule | Default | Change with |
 |---|---|---|
+| signed with | RS256 alone | `.with_algorithms([…])` or `.with_slauth_algorithms()` (below, "ML-DSA-44") |
 | `iss` equals the issuer, exactly (a trailing slash is a mismatch) | always; `iss` required | — |
 | `exp` | always; required | — |
 | `aud` | `Audience::Required(aud)`: required, and equal to `aud` or an array containing it. `Audience::IfPresent(aud)`: absent passes; present, it must equal `aud` or be an array of strings containing it, and any other `aud` (a number, `null`, an array holding a non-string) is refused. `Audience::NotValidated`: not checked, whatever the token carries | the `Audience` you pass |
@@ -350,8 +352,9 @@ none.
 jsonwebtoken lets an `aud` it cannot parse through when `aud` is not
 required, so this crate checks `IfPresent` itself, after the signature.
 
-Everything else is `Verifier::new`'s, from the same code: RS256 only (`none`
-and HS256 refused before the signature), a `kid` required
+Everything else is `Verifier::new`'s, from the same code: RS256 only, unless
+the checks say otherwise (`none` and HS256 are refused before the signature
+whatever they say), a `kid` required
 (`AuthError::MissingKid`), the key-fitness rules below, and the error
 classification. `for_issuer` builds its own `JwksCache` from the URL, as `new`
 does — no cache for one issuer can be paired with rules for another — with
@@ -404,11 +407,12 @@ as for `for_issuer`, with the cache's JWKS URL. Two opt-in settings go with
 it, both off by default:
 
 - `JwksCache::report_unusable_keys(true)`: a kid the issuer publishes with no
-  key that can verify RS256 is `AuthError::UnusableKey(reason)`, a 5xx at the
-  consumer, rather than a 401 (below, "Unusable keys").
+  key that can verify RS256 (nor ML-DSA-44, for checks that accept it) is
+  `AuthError::UnusableKey(reason)`, a 5xx at the consumer, rather than a 401 (below, "Unusable keys").
 - `Verifier::screen(ScreenPolicy::Strict)`: a malformed, oversized,
-  `crit`-bearing or non-RS256 token, or one with an empty or oversized `kid`,
-  is refused before the key lookup (below, "Before the key lookup").
+  `crit`-bearing token, one signed with an algorithm the verifier does not
+  accept, or one with an empty or oversized `kid`, is refused before the key
+  lookup (below, "Before the key lookup").
 
 ```rust
 use std::time::Duration;
@@ -429,13 +433,84 @@ let claims: serde_json::Value = verifier.verify_bearer_claims(token).await?;
 `for_issuer`, which build theirs, never report; `screen` works on any
 verifier.
 
+### ML-DSA-44: post-quantum signatures, opt-in
+
+A verifier accepts RS256 alone until its `ClaimChecks` say otherwise, and one
+that says nothing answers every token exactly as before, errors included.
+`SigningAlgorithm::MlDsa44` is ML-DSA-44 (FIPS 204), in a token and a key set
+as RFC 9964 writes them: a header `alg` of `ML-DSA-44`, and an `AKP` key.
+
+```rust
+use stridelabs_auth::{Audience, ClaimChecks, JwksCache, SigningAlgorithm, Verifier};
+
+// Accept both, RS256 and ML-DSA-44:
+let checks = ClaimChecks::new(issuer, Audience::Required("my-service".into()))
+    .with_slauth_algorithms();
+let verifier = Verifier::with_cache(checks, JwksCache::new(jwks_url, http_client.clone()));
+
+// In a later release, ML-DSA-44 alone. Build the verifier from these checks:
+// one that is already built keeps the algorithms it was given.
+let checks = ClaimChecks::new(issuer, Audience::Required("my-service".into()))
+    .with_algorithms([SigningAlgorithm::MlDsa44]);
+let verifier = Verifier::with_cache(checks, JwksCache::new(jwks_url, http_client.clone()));
+```
+
+A `Verifier::new` verifier opts in as
+`Verifier::with_cache(old.claim_checks().clone().with_slauth_algorithms(), cache)`,
+its rules otherwise its own, and an `McpVerifier` through
+`McpVerifier::with_cache`.
+
+**Accepting ML-DSA-44 protects nothing by itself.** The point of it is an
+attacker who can forge an RS256 signature, and while a service accepts RS256
+it accepts that forgery. A service is protected once it drops RS256, which it
+can do when every token it is sent, in every environment, is an ML-DSA-44 one
+and the last RS256 one has expired. An empty list refuses every token.
+
+**The published key decides the algorithm, never the token.** An `AKP` key is
+for ML-DSA-44 when its `alg` says exactly that (RFC 9964 requires an `alg`),
+its `pub` is 1,312 octets of unpadded base64url, `use` and `key_ops`, where
+present, are `sig` and include `verify`, it holds no `priv`, and it names no
+member twice. A token is verified only when its header names an accepted
+algorithm **and** a key under its `kid` is for that same one:
+
+| A token whose | Refusal |
+|---|---|
+| `alg` is not accepted | `InvalidToken("algorithm is not accepted")`, or `MalformedToken` for one jsonwebtoken does not know, before the key lookup |
+| `kid` has a usable key, but of the other algorithm | `InvalidToken("algorithm is not accepted")`, with no refetch |
+| `kid` has no usable key of either kind | `UnknownKid` (`Jwks` for an RS256 token whose RSA key cannot be built); with `report_unusable_keys`, `UnusableKey` |
+| `kid` is in no set, or was retired | as for RS256 (the cache, below) |
+
+So over an accepting verifier a token cannot use the mismatch to cause a fetch
+or to be answered as an outage. (A verifier left at RS256 alone keeps its old
+answers here too: an RS256 token naming an ML-DSA-44 key's `kid` is one naming
+a key that is not RSA.)
+
+jsonwebtoken has no ML-DSA, so this crate reads an ML-DSA-44 token's header
+itself, strictly (no member named twice, no `crit` under either screen), and
+checks the signature with aws-lc-rs over the token's exact bytes. The claims
+then go through the same jsonwebtoken validation as an RS256 token's, so every
+rule of a `ClaimChecks` means the same for both; a test compares the two over
+the same payloads.
+
+`JwksCache::verify_claims::<C>(token, screen, &checks)` is the call underneath,
+for a service that keeps a cache and its checks itself. The cache holds no
+policy, so checks that accept different algorithms can share one (a `Verifier`
+or an `McpVerifier` owns its own), each answered by its own list. The functions that take a `&JwkSet` verify RS256
+only, since that type cannot say a key is an ML-DSA-44 one, and
+`jwks_for_kid` answers as it always has.
+
+A token is larger: its signature is 3,227 characters where an RS256 one is
+342, so about 4 KiB in all. Check any limit on header size in front of a
+service (a proxy's, say) before the issuer turns it on.
+
 ## Security notes
 
 ### What is checked
 
 In order, after the screen ("Before the key lookup", below): the issuer's
 key set has a key under the token's `kid` that is
-**fit for RS256 signatures**; the key is usable; the **RS256** signature;
+**fit for RS256 signatures**; the key is usable; the **RS256** signature (or
+ML-DSA-44's, where the checks accept it, above);
 `exp`; `iss` equals the configured issuer; `aud` contains the configured
 audience; a **non-empty `email`** claim; a **non-empty `sub`**. (That is
 `verify_bearer` on a `Verifier::new` verifier. A `Verifier::for_issuer`
@@ -475,10 +550,10 @@ still before the lookup:
 |---|---|
 | at most `screen::MAX_TOKEN_BYTES` (16 KiB) | `MalformedToken` |
 | exactly three dot-separated segments, none empty, each unpadded base64url | `MalformedToken` |
-| a header jsonwebtoken parses | `MalformedToken` |
+| a header jsonwebtoken parses, or an ML-DSA-44 token's where that is accepted | `MalformedToken` |
 | no `crit` header parameter, whatever its value (`[]` and `null` included) | `InvalidToken("critical header parameters are not supported")` |
 | a payload that is UTF-8 throughout and a JSON object | `MalformedToken` |
-| `alg` RS256 | `InvalidToken("algorithm is not accepted")` |
+| `alg` RS256, or another the verifier accepts | `InvalidToken("algorithm is not accepted")` |
 | a `kid`, not empty | `MissingKid` |
 | a `kid` of at most `screen::MAX_KID_BYTES` (256 bytes) | `InvalidToken("key id is too long")` |
 
@@ -490,7 +565,8 @@ in the house mappings. `crit` is refused in any form because RFC 7515
 support, and this crate supports none. The checks are tapper-rs's pre-lookup
 screen, moved here (plan 016 C-1), with its test cases.
 
-`screen::check(token, policy)` runs the same screen with no verifier, key or
+`screen::check(token, policy)` (`check_with(token, policy, algorithms)` for a
+verifier that accepts more than RS256) runs the same screen with no verifier, key or
 I/O, from the same code: `Ok(())` exactly when a verifier with that policy
 would go on to its key lookup, else that verifier's refusal. For a service
 that answers some tokens before it has a verifier (an issuer not configured
@@ -966,11 +1042,15 @@ say).
 `TestKey::mint_with_typ(Some("at+jwt"), &claims)` mints a token typed as
 slauth types its access tokens (`None` leaves `typ` out; `mint` writes `JWT`),
 and `mint_with_kid_and_typ` takes both.
+`MlDsaTestKey` is `TestKey`'s sibling for a service that accepts ML-DSA-44:
+`primary()` and `secondary()`, the same `mint` family (typed `at+jwt` unless
+told otherwise) and `mint_raw`, and `jwks_json()`, or `jwks_json_with(TestKey::primary())`
+for the set of an issuer that signs with both.
 `TestKey::secondary()` is an unrelated keypair, for the two cases that need a
 key the verifier does not trust: a wrong-key signature (`mint_with_kid` with
 the primary kid) and a rotation the cache has to notice.
 
-Both keypairs are **throwaway RSA keys committed to this repository** — not
+All of them are **throwaway keys committed to this repository** — not
 secrets, never used for real authentication, generated fresh for this
 workspace rather than copied from any service. See
 [`testdata/README.md`](testdata/README.md); the repository `.gitignore` has a
@@ -1002,6 +1082,10 @@ issuer's tokens as one of its resource servers, with an Ed25519 and a P-256
 key; the file's header lists their variables. slauth's
 `libs/server/scripts/run-client-tests.sh --features introspection` runs all of
 it against its reference server.
+
+`tests/live_issuer_ml_dsa.rs` is a target of its own, since it needs an issuer
+that signs access tokens with ML-DSA-44: the same variables for the issuer, the
+audience, the subject and the email, and `STRIDELABS_TEST_ML_DSA_ACCESS_TOKEN`.
 
 ## Not included
 

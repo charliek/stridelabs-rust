@@ -14,7 +14,7 @@ use std::fmt;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum AuthMethod {
-    /// An RS256 JWT from the authorization server, audience = the resource.
+    /// A JWT from the authorization server, audience = the resource.
     Jwt,
     /// A credential the app verified itself, through a
     /// [`crate::CredentialVerifier`] (slauth personal access tokens, the

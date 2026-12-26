@@ -72,6 +72,11 @@
 //!    `UnseenKid`. The issuer published the kid, so this is no verdict on
 //!    the token: a consumer maps it where `Jwks` goes. Off, such a set is
 //!    served, and the verifier's own key selection decides.
+//!    [`JwksCache::verify_claims`] applies this rule by its caller's
+//!    [`crate::ClaimChecks`]: where they accept ML-DSA-44, a usable ML-DSA-44
+//!    key makes a kid usable too. The cache itself holds no such policy: it
+//!    keeps every fetched set's keys of both kinds, and each lookup says which
+//!    it counts, so callers with different checks can share one cache.
 //! 6. **An empty set is a failed fetch.** A response that parses as a JWKS
 //!    with zero entries in `keys` (`{"keys": []}`) can verify nothing: it is
 //!    an issuer fault, not a rotation that retired every key. The attempt
@@ -169,6 +174,7 @@ use tracing::Instrument as _;
 use crate::app_name::AppName;
 use crate::config::redact_url;
 use crate::error::{AuthError, UnusableReason};
+use crate::ml_dsa::{published_keys, PublicKey};
 use crate::verify::unusable_kids;
 
 /// How long a fetched key set is served: the most it is ever served for,
@@ -467,8 +473,8 @@ impl State {
 /// bump rather than a deep copy of every key — this happens on the fresh-hit
 /// path, i.e. on essentially every authenticated request.
 #[derive(Debug, Clone)]
-struct Fetched {
-    set: Arc<JwkSet>,
+pub(crate) struct Fetched {
+    pub(crate) set: Arc<JwkSet>,
     /// The set's kids under which no key can verify RS256, with the first
     /// key's reason: computed for every fetched set, on the fetch's task, so
     /// a lookup under the lock reads a map rather than decoding keys.
@@ -476,24 +482,56 @@ struct Fetched {
     /// lookup, so [`JwksCache::report_unusable_keys`] holds from the moment
     /// it is set, whatever the cache had fetched before.
     unusable: Arc<HashMap<String, UnusableReason>>,
+    /// The usable ML-DSA-44 key under each kid that has one, read from the
+    /// same bytes as `set`, which cannot hold one: jsonwebtoken loses the
+    /// `alg` that says what the key is for.
+    ml_dsa: Arc<HashMap<String, PublicKey>>,
     fetched_at: Instant,
     /// The attempt that fetched it.
     id: u64,
 }
 
 impl Fetched {
-    /// Why no key under `kid` can verify, if the cache reports unusable keys
-    /// (`report`) and this set holds the kid only under such keys.
-    fn unusable(&self, kid: &str, report: bool) -> Option<UnusableReason> {
-        self.unusable.get(kid).copied().filter(|_| report)
+    /// Why no key under `kid` can verify, if this set holds the kid only
+    /// under such keys and the lookup is to be refused for it (`report`).
+    fn unusable(&self, kid: &str, report: Report) -> Option<UnusableReason> {
+        self.unusable.get(kid).copied().filter(|_| match report {
+            Report::Nothing => false,
+            Report::NoRs256Key => true,
+            Report::NoKey => !self.ml_dsa.contains_key(kid),
+        })
     }
 
     /// Whether this set answers a lookup for `kid`: it holds the kid, and,
-    /// when the cache reports unusable keys (`report`), a key under it that
-    /// can verify.
-    fn serves(&self, kid: &str, report: bool) -> bool {
+    /// when unusable keys are reported (`report`), a key under it that can
+    /// verify.
+    fn serves(&self, kid: &str, report: Report) -> bool {
         self.set.find(kid).is_some() && self.unusable(kid, report).is_none()
     }
+
+    /// Whether some key under `kid`, a kid this set holds, can verify an
+    /// RS256 signature.
+    pub(crate) fn has_rs256_key(&self, kid: &str) -> bool {
+        !self.unusable.contains_key(kid)
+    }
+
+    /// The first key under `kid` that can verify an ML-DSA-44 signature.
+    pub(crate) fn ml_dsa_key(&self, kid: &str) -> Option<&PublicKey> {
+        self.ml_dsa.get(kid)
+    }
+}
+
+/// Which held kids a lookup is refused for as [`AuthError::UnusableKey`]
+/// (module docs, rule 5): the cache's setting, and the algorithms this
+/// lookup's caller accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Report {
+    /// None: the cache does not report unusable keys.
+    Nothing,
+    /// One with no key that can verify RS256.
+    NoRs256Key,
+    /// One with no key that can verify RS256 or ML-DSA-44.
+    NoKey,
 }
 
 /// One fetch attempt as every waiter sees it: the outcome its task sends,
@@ -537,8 +575,8 @@ struct InFlight {
 /// unusable keys, a kid the set holds only under keys that cannot verify is
 /// "no", so it takes the unknown kid's gate.
 enum Decision<'a> {
-    Serve(&'a Arc<JwkSet>),
-    ServeAndRefresh(&'a Arc<JwkSet>),
+    Serve(&'a Fetched),
+    ServeAndRefresh(&'a Fetched),
     Join(&'a InFlight),
     Start,
     UnknownKid,
@@ -549,7 +587,7 @@ enum Decision<'a> {
 }
 
 /// Pure: the state, the kid, one reading of the clock, the tuning and
-/// whether unusable keys are reported in, a [`Decision`] out. Every gate is
+/// which unusable keys are reported in, a [`Decision`] out. Every gate is
 /// `elapsed >= spacing` on a saturating `elapsed`, so no instant arithmetic
 /// can overflow, and a gate with no attempt behind it is open.
 fn decide<'a>(
@@ -557,7 +595,7 @@ fn decide<'a>(
     kid: &str,
     now: Instant,
     tuning: &Tuning,
-    report_unusable: bool,
+    report: Report,
 ) -> Decision<'a> {
     let since =
         |at: Option<Instant>| at.map_or(Duration::MAX, |at| now.saturating_duration_since(at));
@@ -567,19 +605,19 @@ fn decide<'a>(
         .map(|cached| (cached, now.saturating_duration_since(cached.fetched_at)))
         .filter(|&(_, age)| age < tuning.ttl);
     match (valid, &state.in_flight) {
-        (Some((cached, age)), in_flight) if cached.serves(kid, report_unusable) => {
+        (Some((cached, age)), in_flight) if cached.serves(kid, report) => {
             let refresh = age >= tuning.refresh_at()
                 && in_flight.is_none()
                 && since(state.last_end) >= tuning.backoff(state.failures);
             if refresh {
-                Decision::ServeAndRefresh(&cached.set)
+                Decision::ServeAndRefresh(cached)
             } else {
-                Decision::Serve(&cached.set)
+                Decision::Serve(cached)
             }
         }
         (_, Some(in_flight)) => Decision::Join(in_flight),
         (Some(_), None) if since(state.last_start) >= tuning.floor() => Decision::Start,
-        (Some((cached, _)), None) => match cached.unusable(kid, report_unusable) {
+        (Some((cached, _)), None) => match cached.unusable(kid, report) {
             Some(reason) => Decision::Unusable(reason),
             None if state.seen.contains(kid) => Decision::UnknownKid,
             None => Decision::UnseenKid,
@@ -682,6 +720,9 @@ impl JwksCache {
     /// Map that error where [`AuthError::Jwks`] goes: the issuer published
     /// the kid, so the defect is the issuer's.
     ///
+    /// For [`crate::ClaimChecks`] that accept ML-DSA-44, a kid with a key that
+    /// can verify that is not refused either.
+    ///
     /// The setting is read at each lookup, and every fetched set is checked
     /// whatever it is, so it holds from the moment it is set, a set the
     /// cache fetched before included.
@@ -746,6 +787,10 @@ impl JwksCache {
     /// Returned behind an `Arc`: a cache hit costs a refcount bump, not a
     /// copy of the key set.
     ///
+    /// This is about RS256 keys: jsonwebtoken's `JwkSet` cannot say that a key
+    /// is an ML-DSA-44 one. To check a token of either kind, use
+    /// [`JwksCache::verify_claims`].
+    ///
     /// # Panics
     ///
     /// Requires a Tokio runtime with IO and the time driver enabled, as
@@ -754,15 +799,32 @@ impl JwksCache {
     /// without `enable_time`, panics in tokio's timer (module docs,
     /// "Concurrency").
     pub async fn jwks_for_kid(&self, kid: &str) -> Result<Arc<JwkSet>, AuthError> {
+        self.keys_for_kid(kid, false)
+            .await
+            .map(|fetched| fetched.set)
+    }
+
+    /// [`JwksCache::jwks_for_kid`], returning the fetched set with its
+    /// ML-DSA-44 keys, which count as usable under `accepts_ml_dsa`.
+    pub(crate) async fn keys_for_kid(
+        &self,
+        kid: &str,
+        accepts_ml_dsa: bool,
+    ) -> Result<Fetched, AuthError> {
+        let report = match (self.report_unusable, accepts_ml_dsa) {
+            (false, _) => Report::Nothing,
+            (true, false) => Report::NoRs256Key,
+            (true, true) => Report::NoKey,
+        };
         let (attempt, retry) = {
             let state = self.inner.state();
             let now = self.inner.now();
-            match decide(&state, kid, now, &self.tuning, self.report_unusable) {
-                Decision::Serve(set) => return Ok(Arc::clone(set)),
-                Decision::ServeAndRefresh(set) => {
-                    let set = Arc::clone(set);
+            match decide(&state, kid, now, &self.tuning, report) {
+                Decision::Serve(fetched) => return Ok(fetched.clone()),
+                Decision::ServeAndRefresh(fetched) => {
+                    let fetched = fetched.clone();
                     let _nobody_waits = self.start(state, now, Purpose::RefreshAhead);
-                    return Ok(set);
+                    return Ok(fetched);
                 }
                 Decision::Join(in_flight) => (in_flight.attempt.clone(), in_flight.retry),
                 Decision::Start => self.start(state, now, Purpose::Needed),
@@ -804,7 +866,7 @@ impl JwksCache {
             self.tuning.first_join_wait
         };
         match tokio::time::timeout(wait, attempt).await {
-            Ok(outcome) => self.resolve(outcome, kid),
+            Ok(outcome) => self.resolve(outcome, kid, report),
             Err(_) => {
                 tracing::debug!("JWKS fetch still in flight; this lookup stops waiting on it");
                 Err(AuthError::Jwks(STILL_IN_PROGRESS.into()))
@@ -818,7 +880,8 @@ impl JwksCache {
         &self,
         outcome: Result<Fetched, String>,
         kid: &str,
-    ) -> Result<Arc<JwkSet>, AuthError> {
+        report: Report,
+    ) -> Result<Fetched, AuthError> {
         let fetched = outcome.map_err(AuthError::Jwks)?;
         // The clock is read again, under the lock like every reading the
         // gates use: the set may have crossed its TTL while this lookup was
@@ -840,11 +903,11 @@ impl JwksCache {
             );
             return Err(AuthError::Jwks(EXPIRED_BEFORE_USE.into()));
         }
-        if let Some(reason) = fetched.unusable(kid, self.report_unusable) {
+        if let Some(reason) = fetched.unusable(kid, report) {
             return Err(AuthError::UnusableKey(reason));
         }
         match fetched.set.find(kid) {
-            Some(_) => Ok(fetched.set),
+            Some(_) => Ok(fetched),
             None => Err(AuthError::UnknownKid),
         }
     }
@@ -949,11 +1012,19 @@ async fn run(guard: SlotGuard, timeout: Duration, user_agent: Option<HeaderValue
     // The unusable kids are worked out here, on the fetch's task and off the
     // lock, once per set and whatever the cache reports now: the setting is
     // read at each lookup, so it can change without a refetch.
-    let result = guard.inner.fetch(timeout, user_agent).await.map(|set| {
-        let unusable = unusable_kids(&set);
-        (set, unusable)
-    });
-    guard.complete(result);
+    let result = guard.inner.fetch(timeout, user_agent).await;
+    guard.complete(result.map(|(set, ml_dsa)| Published {
+        unusable: unusable_kids(&set),
+        set,
+        ml_dsa,
+    }));
+}
+
+/// What a successful fetch found: [`Fetched`] before it is stamped.
+struct Published {
+    set: JwkSet,
+    unusable: HashMap<String, UnusableReason>,
+    ml_dsa: HashMap<String, PublicKey>,
 }
 
 /// Attempt `id`'s claim on the in-flight slot, and the only way its outcome
@@ -979,14 +1050,15 @@ struct SlotGuard {
 impl SlotGuard {
     /// Record the outcome and clear the slot in one critical section, then
     /// hand the outcome to the waiters.
-    fn complete(mut self, result: Result<(JwkSet, HashMap<String, UnusableReason>), AuthError>) {
+    fn complete(mut self, result: Result<Published, AuthError>) {
         let outcome = {
             let mut state = self.inner.state();
             let now = self.inner.now();
             let outcome = match result {
-                Ok((set, unusable)) => Ok(Fetched {
-                    set: Arc::new(set),
-                    unusable: Arc::new(unusable),
+                Ok(published) => Ok(Fetched {
+                    set: Arc::new(published.set),
+                    unusable: Arc::new(published.unusable),
+                    ml_dsa: Arc::new(published.ml_dsa),
                     fetched_at: now,
                     id: self.id,
                 }),
@@ -1079,7 +1151,7 @@ impl Inner {
         &self,
         timeout: Duration,
         user_agent: Option<HeaderValue>,
-    ) -> Result<JwkSet, AuthError> {
+    ) -> Result<(JwkSet, HashMap<String, PublicKey>), AuthError> {
         // Per-request timeout, because a lookup that joined a first attempt
         // waits for it: without a bound, a hanging issuer would hold those
         // lookups until the socket died on its own. reqwest::Client has NO
@@ -1136,7 +1208,7 @@ impl Inner {
         if set.keys.is_empty() {
             return Err(AuthError::Jwks(NO_KEYS.into()));
         }
-        Ok(set)
+        Ok((set, published_keys(&body)))
     }
 }
 

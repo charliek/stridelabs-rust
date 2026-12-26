@@ -11,6 +11,43 @@ for a consumer's pin.
 
 ## [Unreleased]
 
+### ML-DSA-44 access tokens, opt-in (stridelabs-auth, stridelabs-mcp)
+
+A verifier can accept access tokens signed with ML-DSA-44 (FIPS 204, a
+post-quantum signature; RFC 9964 in tokens and key sets) beside RS256, or in
+its place. **Nothing changes until a consumer opts in**: the default is RS256
+alone, and a verifier left at it gives every token the answer it gave before,
+errors included.
+
+- **Opting in** is a `ClaimChecks` setting: `with_slauth_algorithms()` accepts
+  both, `with_algorithms([SigningAlgorithm::MlDsa44])` that one alone. It
+  reaches a verifier through `Verifier::for_issuer`, `Verifier::with_cache` or
+  `McpVerifier::with_cache`. For a verifier built with `Verifier::new`,
+  `verifier.claim_checks().clone().with_slauth_algorithms()` keeps its rules.
+- **A service is protected only once it drops RS256.** While it accepts both,
+  whoever can forge an RS256 signature is still let in. Drop it when every
+  token the service is sent is an ML-DSA-44 one and the last RS256 one has
+  expired.
+- **The published key decides the algorithm**, never the token's header. A
+  token that names one and a key of the other is
+  `InvalidToken("algorithm is not accepted")`, with no refetch.
+- **`JwksCache::verify_claims(token, screen, &checks)`** is new: verification
+  for a consumer that holds the cache and its checks itself. Checks with
+  different algorithms can share one cache.
+- **`screen::check_with(token, policy, algorithms)`** is `screen::check` for a
+  verifier that accepts more than RS256.
+- **`test_support::MlDsaTestKey`** mints ML-DSA-44 tokens and publishes the
+  matching JWK.
+
+The functions that take a `&JwkSet`, and `JwksCache::jwks_for_kid`, are about
+RS256 keys, as before. An ML-DSA-44 token is about 4 KiB, where an RS256 one
+is 1 to 2: check header size limits in front of a service before its issuer
+turns the algorithm on.
+
+`aws-lc-rs` is now a dependency of stridelabs-auth in every build, at 1.18 or
+later; jsonwebtoken already brought it, so no crate joins the graph.
+`client-assertion` still gates `AssertionSigner`.
+
 ### A new crate, stridelabs-login: signing in with OpenID Connect
 
 For the apps whose command lines and servers sign people in through slauth, or

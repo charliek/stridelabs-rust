@@ -8,6 +8,8 @@
 //!
 //! Nor is a member read through `serde_json`'s `Value`, which can take an
 //! object for what it holds ([`crate::json`]).
+//!
+//! An ML-DSA token's header is read the same way ([`crate::ml_dsa`]).
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -77,7 +79,8 @@ mod tests {
             Value::Number(number) => number.as_u64().map_or(Json::Other, Json::Integer),
             Value::String(text) => Json::String(text),
             Value::Array(items) => Json::Array(items.into_iter().map(as_json).collect()),
-            Value::Null | Value::Object(_) => Json::Other,
+            Value::Null => Json::Null,
+            Value::Object(_) => Json::Other,
         }
     }
 
