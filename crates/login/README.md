@@ -61,6 +61,7 @@ app's.
 |---|---|---|
 | *(none)* | anyone | `Secret` (a text that prints as `[redacted]` and compares in constant time) and `random_token()` |
 | `cli` | command lines, on macOS and Linux | module `cli`: `sign_in` (browser here), `begin_pasted` (browser elsewhere, the address pasted back), `begin_device` (a short code, RFC 8628); `Session` and `LoginFile`. Brings no TLS, no JWT library and no server crate (CI-guarded) |
+| `test-support` | the tests of an app that has `cli` | `SignedIn::for_test`, a sign-in that no provider gave |
 | `web` | an app's server | module `web`: `WebSignIn`, `Cookie`, `CookieKey`, `same_origin`, `local_path`. Brings `stridelabs-auth` with `client-assertion`, and so aws-lc-rs; no TLS |
 
 `default = []`. (`_flow` is what the two share; don't turn it on by itself.)
@@ -87,35 +88,89 @@ leaving for the other address at all.
 
 ```rust,no_run
 use stridelabs_login::cli::{
-    begin_device, sign_in, ClientConfig, ListenerOptions, LoginFile, Pages, Replaced, Session,
-    SystemOpener,
+    begin_device, sign_in, Account, ClientConfig, Credential, ListenerOptions, LocalNames,
+    LoginFile, NotKept, NotRevoked, Pages, Place, Replaced, Session, SignedIn, SystemOpener, Way, Wishes,
 };
+# use stridelabs_login::Secret;
+# fn confirmed(_: &Account) -> bool { true }
+# fn whoami(_: &Secret) -> Result<String, String> { Ok("Ada".into()) }
+# fn send(_: &Secret) -> u16 { 200 }
+# async fn paste(_: &reqwest::Client, _: &ClientConfig)
+# -> Result<SignedIn, Box<dyn std::error::Error>> { Err("".into()) }
 
-# async fn example(http: reqwest::Client, dir: std::path::PathBuf, here: bool, yes: fn() -> bool)
+# async fn example(http: reqwest::Client, dir: std::path::PathBuf, wishes: Wishes, named: Option<&str>)
 # -> Result<(), Box<dyn std::error::Error>> {
+let server = "https://app.example";
 let config = ClientConfig::new("https://auth.example", "app-cli", "openid email offline_access")?
-    .with_resource("https://app.example")?;
-let session = Session::new(http.clone(), LoginFile::new(dir, "https://app.example"));
+    .with_resource_at(server, named, LocalNames::Distinct)?;
+let session = Session::new(http.clone(), LoginFile::new(dir, server));
 
-// `app login`
-let signed_in = if here {
-    let options = ListenerOptions::new(Pages::new("App"));
-    sign_in(&http, &config, &SystemOpener, &options).await?
-} else {
-    let pending = begin_device(&http, &config).await?;
-    eprintln!("Open {} and type {}", pending.verification_uri(), pending.user_code());
-    pending.wait().await?
+// `app login`: the way that suits, and the next one where it won't do
+let place = Place::look();
+let mut way = Way::choose(&wishes, &place)?;
+let signed_in = loop {
+    way = match way {
+        Way::Browser => {
+            let opener = SystemOpener::telling(|url| eprintln!("Sign in here:\n\n  {url}\n"));
+            let options = ListenerOptions::new(Pages::new("App"));
+            match sign_in(&http, &config, &opener, &options).await {
+                Ok(done) => break done,
+                Err(why) => why.instead().ok_or(why)?,
+            }
+        }
+        Way::Code => {
+            let done = async {
+                let pending = begin_device(&http, &config).await?;
+                eprintln!("Open {} and type {}", pending.verification_uri(), pending.user_code());
+                pending.wait().await
+            };
+            match done.await {
+                Ok(done) => break done,
+                Err(why) => why.instead(&place)?.ok_or(why)?,
+            }
+        }
+        // `begin_pasted`, and a question until the address is the right one
+        Way::Paste => break paste(&http, &config).await?,
+    };
 };
-eprintln!("Signed in as {:?}. Keep it?", signed_in.account.email);
-if yes() {
-    session.adopt(signed_in, Replaced::Revoke).await?;
-} else if let Err(why) = session.discard(signed_in).await {
-    eprintln!("It could not be ended at the provider: {why}");
+// Is it the right account, and does the app's own server take it?
+let agreed = match wishes.yes || confirmed(&signed_in.account) {
+    true => whoami(signed_in.access_token()),
+    false => Err("the sign-in was not kept".into()),
+};
+let lives_on = |why: Option<NotRevoked>| {
+    if let Some(why) = why {
+        eprintln!("A sign-in was not ended at the provider: {why}");
+    }
+};
+match session.settle(signed_in, |_| Replaced::Revoke, agreed).await {
+    Ok(kept) => {
+        lives_on(kept.adopted.not_revoked);
+        println!("Signed in as {}", kept.answer);
+    }
+    Err(NotKept::Refused { why, not_revoked, .. }) => {
+        lives_on(not_revoked);
+        return Err(why.into());
+    }
+    Err(NotKept::NotStored(not_adopted)) => {
+        lives_on(not_adopted.not_revoked);
+        return Err(not_adopted.why.into());
+    }
 }
 
-// Every other command, and every request of a long one
-let token = session.access_token().await?;
-# let _ = token;
+// Every request of every command: a second token after a 401, and no third
+let credential = Credential::stored(session.clone());
+let mut tokens = credential.request();
+let mut status = 401;
+while let Some(token) = tokens.next().await? {
+    status = send(&token);
+    if status != 401 {
+        break;
+    }
+}
+if status == 401 {
+    return Err("the server did not accept the sign-in".into());
+}
 
 // `app logout`
 if let Some(out) = session.sign_out().await? {
@@ -126,8 +181,11 @@ if let Some(out) = session.sign_out().await? {
 # Ok(()) }
 ```
 
-- **Ask for a token before each request**, not once per process. After a 401,
-  ask once with `access_token_after_refusal` and believe a second 401.
+- **Ask for a token before each request**, not once per process.
+  `Credential::request` gives it, and one more after a 401; believe a second
+  401. A token from the environment goes through `Credential::given`, which
+  refuses a text that is none. (`Session::access_token` and
+  `access_token_after_refusal` are what is under it.)
 - **Any number of processes share one login.** A refresh happens under a lock
   on the file, once; the others wait and take its result. A refresh token is
   presented once more when its answer was lost or settled nothing (a 503, or a
@@ -137,32 +195,37 @@ if let Some(out) = session.sign_out().await? {
   `Unavailable` is worth trying again later, also in a long wait, and `Refused`
   is not. Its `oauth_error` tells a client that is not registered right
   (`invalid_client`, `unauthorized_client`) from the rest.
-- **Say whose account it is and ask, before `adopt`.** The browser may have
+- **Say whose account it is and ask, before it is stored.** The browser may have
   been signed in as somebody else. `SignedIn::access_token` is there to ask
-  the app's own server first whether it takes this person. Until `adopt` or
-  `discard`, let no `?` drop it: it would live on at the provider with nobody
-  holding it, and only a warning in the log.
-- **`Replaced::Revoke`** ends the login that a new one replaces; right for
-  slauth. At a provider where revoking one refresh token ends the browser's
-  whole session, as Keycloak does, use `Leave`. `adopt_with` is told which by
-  the login that is really replaced, and gives back whose it was and whether it
-  lives on at the provider; `adopt` only logs that, and nothing about an old one
-  that was to be left. The same choice is made for a new sign-in that couldn't be
-  stored: with `Leave` it isn't ended.
+  the app's own server first whether it takes this person. Then `settle` stores
+  the sign-in or gives it up, by what came of asking. Do the asking in a function
+  that borrows the `SignedIn`: one that a `?` drops lives on at the provider with
+  nobody holding it, and only a warning in the log.
+- **`Replaced::Revoke`** ends a sign-in that is given up; right for slauth. At a
+  provider where revoking one refresh token ends the browser's whole session, as
+  Keycloak does, answer `Leave`. The app is asked about the very sign-in: the
+  login that was replaced, or the new one when it was refused or couldn't be
+  stored. It is told whose the old login was and whether either lives on at the
+  provider. An old login's provider has 8 seconds to end it; the new one is
+  stored by then, so an app can say from `ending` what it is waiting for.
+- **What helps against an error** is `helps()`: signing in, waiting, telling
+  whoever runs the app, or none of these. The exit code and the words are the
+  app's.
 - **`SystemOpener` opens no browser unless stdin and stderr are terminals**, so
-  a script or an agent never does. `local_browser` helps an app choose between
-  the three ways. A browser that doesn't start is `SignInError::Opener`, so the
-  app can go on to a code; one that starts and shows nothing can't be noticed,
-  so print the address too.
-- **A code may be refused where a browser is not** (`NotOffered`, and
-  `ClientNotAllowed`, which also stands for a scope that the client may not ask
-  for with a code). Go on to `begin_pasted`, if somebody is there to paste.
-- **The app must check that a resource is its server's.** If a server tells the
-  command line which issuer, client or resource to use, compare the resource
-  with that server's own address before signing in: otherwise a hostile server
-  asks for, and gets, a token for another one. If it names no resource, don't
-  leave it out: name one at the address the person typed, or refuse. The
-  provider may otherwise choose for itself what the token is good for.
+  a script or an agent never does, and `Way::choose` starts nothing off a
+  terminal unless the flags name both a way and `--yes`. A browser that doesn't
+  start is `SignInError::Opener`; one that starts and shows nothing can't be
+  noticed, so print the address too, as `SystemOpener::telling` does.
+- **One way may be refused where another is not**, and `instead()` names the
+  next: a code where no browser starts, pasting where the provider offers no code
+  or not to this client (also for a scope it may not ask for that way). It says
+  `NobodyHere` where only pasting is left and there is no terminal: don't wait.
+- **A resource must be the app server's own.** If a server tells the command line
+  which issuer, client or resource to use, `with_resource_at` compares it with
+  the address the person typed: otherwise a hostile server asks for, and gets, a
+  token for another one. If it names none, that is `NotNamed`: name one at the
+  typed address, or refuse. The provider may otherwise choose for itself what the
+  token is good for.
 - **On a current-thread runtime, let a call that has begun come back** before
   the program ends: the refresh runs on a task that ends with the runtime.
 

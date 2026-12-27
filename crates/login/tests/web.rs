@@ -239,6 +239,19 @@ async fn an_outage_is_asked_about_once_in_a_while() {
     assert_eq!(issuer.world().count("/discovery"), 2);
 }
 
+/// Held for an hour, it would fail each sign-in that needs the broken part.
+#[tokio::test]
+async fn a_document_that_is_broken_anywhere_is_none() {
+    let issuer = Issuer::start().await;
+    issuer.world().document = json!({ "userinfo_endpoint": 7 });
+    let web = sign_in_at(&issuer);
+    let broken = web.begin((), None).await.map(drop).unwrap_err();
+    assert!(matches!(broken, WebError::Discovery(_)) && broken.is_transient());
+    issuer.world().document = json!({ "userinfo_endpoint": null });
+    let web = sign_in_at(&issuer);
+    web.begin((), None).await.unwrap();
+}
+
 #[tokio::test]
 async fn an_id_token_that_is_not_this_sign_ins_is_refused() {
     for claims in [

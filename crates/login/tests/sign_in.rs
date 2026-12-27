@@ -119,7 +119,13 @@ async fn how_the_browser_comes_back_decides() {
     type Back = Vec<(&'static str, Option<String>)>;
     let cases: Vec<(Back, Is)> = vec![
         (vec![("error", some("access_denied"))], |e| {
-            matches!(e, CallbackError::Denied)
+            matches!(
+                e,
+                CallbackError::Denied {
+                    description: None,
+                    ..
+                }
+            )
         }),
         (
             vec![
@@ -178,14 +184,34 @@ async fn a_denial_says_why_in_the_browser() {
     let options = ListenerOptions::new(Pages::new("App"));
     let denied = sign_in(&client(), &config(&issuer), &opener, &options).await;
     let denied = denied.unwrap_err();
-    assert!(matches!(
-        denied,
-        SignInError::Callback(CallbackError::Denied)
-    ));
     assert!(denied.to_string().contains("may not use the app"));
     assert!(!format!("{denied} {denied:?}").contains("No access"));
+    // And for the terminal, if the app wants it there.
+    let SignInError::Callback(CallbackError::Denied { description, .. }) = denied else {
+        panic!("{denied:?}");
+    };
+    let said = description.unwrap();
+    assert_eq!(said.expose(), "No access to <this> application.");
     let shown = shown.await.unwrap();
     assert!(shown.contains("No access to &lt;this&gt; application. (access_denied)"));
+}
+
+/// Nobody shows a page there: the sentence is only in the pasted address.
+#[tokio::test]
+async fn a_pasted_denial_says_why() {
+    let issuer = Issuer::start().await;
+    issuer.world().redirect = vec![
+        ("error", Some("access_denied".into())),
+        ("error_description", Some("No access.\u{1b}[2J".into())),
+    ];
+    let pending = begin_pasted(&client(), &config(&issuer)).await.unwrap();
+    let back = issuer.browse(pending.authorize_url().expose()).await;
+    match pending.read_address(back.as_str()) {
+        Err(CallbackError::Denied { description, .. }) => {
+            assert_eq!(description.unwrap().expose(), "No access.[2J");
+        }
+        other => panic!("{other:?}"),
+    }
 }
 
 /// An ID token may leave the email and the name to userinfo, and then the

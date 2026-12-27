@@ -48,6 +48,50 @@ turns the algorithm on.
 later; jsonwebtoken already brought it, so no crate joins the graph.
 `client-assertion` still gates `AssertionSigner`.
 
+### stridelabs-login: the calls its two command lines share
+
+What falconer and parcel each wrote by hand (feature `cli`). The login file is
+as it was.
+
+**What breaks**, for an app that pins a commit since the crate was merged:
+
+- `CallbackError::Denied` is `Denied { description }`, the provider's own
+  sentence, cleaned; and `DeviceError::Denied` is `Denied {}`, with none, since
+  the answer it stands in can quote the device code. Match both as
+  `Denied { .. }`: more can be added without another break. The message is the
+  same, and `WebError::Denied` too.
+
+Added:
+
+- `Session::settle`: stores a sign-in or gives it up, by what the person and the
+  app's server said (`Kept`, `NotKept`). The app is asked about one that was
+  refused too: `Replaced::Leave` leaves it, and says so.
+- `ClientConfig::with_resource_at`: only a resource that is at the server's own
+  address (`LocalNames`, `ResourceError`).
+- `Credential` and `Tokens`: a token for a request, another after a 401, and no
+  third. `Credential::given` refuses a text that no header can carry.
+- `Way::choose` (`Wishes`, `Place`), and `instead()` on `SignInError` and
+  `DeviceError`: which way to sign in, and which to try next.
+- `helps()` on `SessionError`, `SignInError` and `DeviceError` (`Helps`).
+- `SystemOpener::telling`: the address, before the browser opens.
+- Feature `test-support`: `SignedIn::for_test`.
+
+Changed:
+
+- The provider of a replaced login has 8 seconds to end it, where it had up to
+  18. `ending` is asked once the new login is stored, so an app can say so there.
+- `StoreError::Unusable` is now only about the login that is there, which signing
+  in again replaces. What that doesn't mend is `StoreError::Io`: a directory or a
+  lock file of another user, a directory in the login's place, a new login that
+  is too large.
+- `WebSignIn` refuses a discovery document whose `userinfo_endpoint` is no text,
+  as before the last change: it is asked for again after 5 seconds. A command
+  line goes on without.
+
+**What each app changes.** falconer: `Denied { .. }` in two matches. parcel: the
+same two in its command line; nothing in its server. Moving onto the new calls
+is up to them.
+
 ### stridelabs-login: what its first two command lines found
 
 For apps that pin a commit since the crate was merged. **No type or function

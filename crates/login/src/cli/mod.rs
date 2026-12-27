@@ -12,10 +12,13 @@
 //! Each ends in a [`SignedIn`] that is not stored yet: the app says whose
 //! [`Account`] it is and asks, then
 //! hands it to a [`Session`], which many short-lived processes can share.
+//! [`Way`] says which to begin with, and which to try when one won't do.
 
 mod clock;
 mod config;
+mod credential;
 mod device;
+mod helps;
 mod id_token;
 mod loopback;
 mod opener;
@@ -23,18 +26,23 @@ mod pages;
 mod session;
 mod sign_in;
 mod store;
+mod way;
 
 pub use clock::{Clock, SystemClock};
-pub use config::ClientConfig;
+pub use config::{ClientConfig, LocalNames, ResourceError};
+pub use credential::{Credential, NotAToken, Tokens};
 pub use device::{begin_device, DeviceError, PendingDevice};
+pub use helps::Helps;
 pub use id_token::Account;
 pub use loopback::ListenerOptions;
 pub use opener::{local_browser, BrowserOpener, SystemOpener};
 pub use pages::Pages;
 pub use session::{
-    Adopted, LoginDetails, NotAdopted, NotRevoked, Replaced, Session, SessionError, SignedOut,
+    Adopted, Kept, LoginDetails, NotAdopted, NotKept, NotRevoked, Replaced, Session, SessionError,
+    SignedOut,
 };
 pub use sign_in::{
     begin_pasted, sign_in, CallbackError, PastedCode, PendingSignIn, SignInError, SignedIn,
 };
 pub use store::{LoginFile, StoreError};
+pub use way::{NobodyHere, Place, Way, Wishes};

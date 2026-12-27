@@ -35,25 +35,47 @@ where
 /// opener of its own.
 ///
 /// It takes up to a second, to notice a browser that doesn't start. One that
-/// starts and shows nothing isn't noticed: print the address too.
+/// starts and shows nothing isn't noticed: print the address too, as
+/// [`telling`](Self::telling) does.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemOpener;
 
+impl SystemOpener {
+    /// The same, and `tell` is given the address first, for the person to open
+    /// it by hand if no browser shows. Not when it refuses to open one at all.
+    /// If it then fails, nobody listens at that address any more: say so.
+    pub fn telling(tell: impl Fn(&str) + Send + Sync) -> impl BrowserOpener {
+        move |url: &str| open(on_a_terminal(), browser(), url, &tell)
+    }
+}
+
 impl BrowserOpener for SystemOpener {
     fn open(&self, url: &str) -> io::Result<()> {
-        if !(io::stdin().is_terminal() && io::stderr().is_terminal()) {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "not on a terminal, so no browser is opened",
-            ));
-        }
-        let program = if cfg!(target_os = "macos") {
-            "open"
-        } else {
-            "xdg-open"
-        };
-        start(Command::new(program).arg(url), WATCHED)
+        open(on_a_terminal(), browser(), url, |_| ())
     }
+}
+
+fn on_a_terminal() -> bool {
+    io::stdin().is_terminal() && io::stderr().is_terminal()
+}
+
+fn browser() -> Command {
+    Command::new(if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    })
+}
+
+fn open(terminal: bool, mut browser: Command, url: &str, tell: impl Fn(&str)) -> io::Result<()> {
+    if !terminal {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "not on a terminal, so no browser is opened",
+        ));
+    }
+    tell(url);
+    start(browser.arg(url), WATCHED)
 }
 
 /// Start it, and see it through its first moments: it is an error that it
@@ -129,6 +151,37 @@ mod tests {
         // Nor is one that stays, whatever it ends with.
         let (stays, took) = run("sleep 10; exit 3", 200);
         assert!(stays.is_ok() && took < Duration::from_secs(8), "{took:?}");
+    }
+
+    #[test]
+    fn the_address_is_told_before_the_browser_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let started = dir.path().join("started");
+        let told = std::cell::RefCell::new(Vec::new());
+        let browser = || {
+            let mut browser = Command::new("sh");
+            browser
+                .args(["-c", r#"echo "$1" > "$0.new" && mv "$0.new" "$0""#])
+                .arg(&started);
+            browser
+        };
+        let tell = |url: &str| {
+            assert!(!started.exists(), "not yet");
+            told.borrow_mut().push(url.to_owned());
+        };
+        let refused = open(false, browser(), "https://a.example/?a=b", tell);
+        assert_eq!(refused.unwrap_err().kind(), io::ErrorKind::Unsupported);
+        assert!(told.borrow().is_empty() && !started.exists());
+
+        open(true, browser(), "https://a.example/?a=b", tell).unwrap();
+        assert_eq!(*told.borrow(), ["https://a.example/?a=b"]);
+        // On a busy machine it may outlast the time it is watched for.
+        let until = Instant::now() + Duration::from_secs(30);
+        while !started.exists() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let opened = std::fs::read_to_string(&started).unwrap();
+        assert_eq!(opened, "https://a.example/?a=b\n");
     }
 
     #[test]
