@@ -58,6 +58,8 @@ struct Code {
     redirect_uri: String,
     nonce: Option<String>,
     subject: String,
+    /// The sign-in it was used for.
+    redeemed: Option<usize>,
 }
 
 struct Device {
@@ -346,6 +348,7 @@ async fn authorize(State(issuer): State<Issuer>, RawQuery(query): RawQuery) -> R
             redirect_uri: asked["redirect_uri"].clone(),
             nonce: asked.get("nonce").cloned(),
             subject,
+            redeemed: None,
         },
     );
     let mut back = Url::parse(&asked["redirect_uri"]).unwrap();
@@ -438,15 +441,25 @@ fn signed_in(issuer: &Issuer, subject: &str, nonce: Option<&str>) -> Value {
 }
 
 fn redeem(issuer: &Issuer, form: &Form) -> Result<Value, &'static str> {
-    let code = form
-        .get("code")
-        .and_then(|c| issuer.world().codes.remove(c));
-    let code = code.ok_or("invalid_grant")?;
-    let verified = form.get("code_verifier").map(|v| challenge(v)) == Some(code.challenge);
+    let presented = form.get("code").ok_or("invalid_request")?;
+    let mut world = issuer.world();
+    let mut code = world.codes.remove(presented).ok_or("invalid_grant")?;
+    // As slauth: a code that is used twice ends what it was used for.
+    if let Some(sign_in) = code.redeemed {
+        world.end(sign_in);
+        return Err("invalid_grant");
+    }
+    drop(world);
+    let verified =
+        form.get("code_verifier").map(|v| challenge(v)).as_ref() == Some(&code.challenge);
     if !verified || form.get("redirect_uri") != Some(&code.redirect_uri) {
         return Err("invalid_grant");
     }
-    Ok(signed_in(issuer, &code.subject, code.nonce.as_deref()))
+    let tokens = signed_in(issuer, &code.subject, code.nonce.as_deref());
+    let mut world = issuer.world();
+    code.redeemed = Some(world.sign_ins);
+    world.codes.insert(presented.clone(), code);
+    Ok(tokens)
 }
 
 fn refresh(issuer: &Issuer, form: &Form) -> Result<Value, &'static str> {

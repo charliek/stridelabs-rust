@@ -14,7 +14,7 @@ default = []
 # A command line: the three ways to sign in, and the login file that many
 # processes share. Unix only. No server crate and no JWT library: a
 # command-line binary compiles none of them (CI's guard).
-cli = ["_flow", "dep:rustix", "dep:tracing"]
+cli = ["_flow", "dep:ctrlc", "dep:rustix", "dep:tracing"]
 # An app's own server: the code exchange, the ID token's checks (through
 # stridelabs-auth's `Verifier`), and cookies. aws-lc-rs signs the cookies: the
 # crypto backend stridelabs-auth already brings, so no crate joins the graph.
@@ -48,6 +48,7 @@ url = { workspace = true, optional = true }
 # command line should not compile process, signal and the rest for this.
 tokio = { version = "1", default-features = false, features = ["io-util", "macros", "net", "rt", "sync", "time"], optional = true }
 rustix = { workspace = true, features = ["fs", "process"], optional = true }
+ctrlc = { workspace = true, optional = true }
 stridelabs-auth = { workspace = true, features = ["client-assertion"], optional = true }
 http = { workspace = true, optional = true }
 aws-lc-rs = { workspace = true, optional = true }
@@ -58,6 +59,8 @@ axum = { workspace = true }
 # An answer that breaks off half-way.
 futures-util = { workspace = true }
 stridelabs-auth = { workspace = true, features = ["client-assertion", "test-support"] }
+# A terminal and a pipe that have stalled.
+rustix = { workspace = true, features = ["pipe", "pty", "stdio"] }
 tempfile = "3"
 tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber = { workspace = true }
@@ -68,6 +71,10 @@ required-features = ["cli"]
 
 [[test]]
 name = "session"
+required-features = ["cli"]
+
+[[test]]
+name = "ctrl_c"
 required-features = ["cli"]
 
 [[test]]

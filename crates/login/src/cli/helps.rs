@@ -66,7 +66,9 @@ impl SignInError {
                 | CallbackError::NotTheAddress(_)
                 | CallbackError::OtherSignIn,
             )
-            | Self::PasswordTooOld { .. } => Helps::SigningIn,
+            | Self::PasswordTooOld { .. }
+            | Self::AnswerLost { .. }
+            | Self::Stopped { .. } => Helps::SigningIn,
             Self::Callback(CallbackError::Authorization { error, .. }) => oauth(Some(error)),
             Self::Exchange(err) => token(err),
             // The client may not have `offline_access`.
@@ -194,6 +196,14 @@ mod tests {
                 SignInError::PasswordTooOld { not_revoked: None },
                 Helps::SigningIn,
             ),
+            (
+                SignInError::AnswerLost {
+                    why: away().into(),
+                    not_revoked: None,
+                },
+                Helps::SigningIn,
+            ),
+            (SignInError::Stopped { not_revoked: None }, Helps::SigningIn),
             (
                 SignInError::Opener(io::ErrorKind::NotFound.into()),
                 Helps::Nothing,

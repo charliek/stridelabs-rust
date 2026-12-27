@@ -2,17 +2,20 @@
 //! redirect back (to the loopback listener, or pasted) and the code exchange.
 
 use std::fmt;
+use std::future::{ready, Future};
 use std::io;
-use std::time::{Duration, Instant};
+use std::pin::pin;
+use std::time::Duration;
 
 use serde::Deserialize;
+use tokio::time::{timeout, Instant};
 use url::Url;
 
 use super::clock::unix_now;
 use super::id_token::{self, Account, Asked, Doubt};
 use super::loopback::{free_port, redirect_uri, ListenerOptions, LoopbackListener};
 use super::opener::BrowserOpener;
-use super::session::{in_time, revoke, NotRevoked, Replaced};
+use super::session::{in_time, revoke, NotRevoked, Replaced, ENDING};
 use super::ClientConfig;
 use crate::discovery::{fetch, DiscoveryError, Document, Rule};
 use crate::http::DEADLINE;
@@ -21,6 +24,13 @@ use crate::redirect::{Expected, Redirect};
 use crate::text::{error_code, prose};
 use crate::token::{self, TokenError, Tokens};
 use crate::{random_token, userinfo, Secret};
+
+/// Before a code is exchanged once more: time for a provider that restarts.
+const AGAIN: Duration = Duration::from_secs(1);
+
+/// How long a code is good for at slauth, and the most that RFC 6749 (4.1.2)
+/// recommends. How long this one is, nobody says.
+const CODE_LIFE: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -33,8 +43,30 @@ pub enum SignInError {
     Opener(io::Error),
     #[error(transparent)]
     Callback(#[from] CallbackError),
+    /// No sign-in was begun, or none that lasts.
     #[error("the code could not be exchanged: {0}")]
     Exchange(TokenError),
+    /// The provider's answer to the code was lost, and it may have held the
+    /// tokens. The code is good only once, and of no more use. Sign in again.
+    #[error("an answer of the provider's was lost ({why}), and the code can't be used any more")]
+    #[non_exhaustive]
+    AnswerLost {
+        why: TokenError,
+        /// Why a sign-in lives on at the provider, or may. `None` when it was
+        /// asked again, and what came was ended; or when it refused the code
+        /// then, within ten minutes of the sign-in's start: one like slauth,
+        /// whose codes last that long, ends what a code was used for when it is
+        /// used again, as RFC 6749 (4.1.2) wants.
+        not_revoked: Option<NotRevoked>,
+    },
+    /// The app stopped it ([`sign_in_or_stop`]).
+    #[error("the sign-in was stopped")]
+    #[non_exhaustive]
+    Stopped {
+        /// Why a sign-in that had just begun lives on at the provider. `None`
+        /// when none does.
+        not_revoked: Option<NotRevoked>,
+    },
     /// The provider signed somebody in, and its ID token can't be believed.
     #[error("the ID token was refused: {why}")]
     #[non_exhaustive]
@@ -59,13 +91,15 @@ pub enum SignInError {
 }
 
 impl SignInError {
-    /// Why a sign-in that the provider had begun lives on there: the app says
-    /// so, as nobody holds it any more. `None` when none does.
+    /// Why a sign-in that the provider had begun lives on there, or may: the
+    /// app says so, as nobody holds it any more. `None` when none does, or as
+    /// in [`AnswerLost`](Self::AnswerLost).
     pub fn not_revoked(&self) -> Option<&NotRevoked> {
         match self {
-            Self::IdToken { not_revoked, .. } | Self::PasswordTooOld { not_revoked } => {
-                not_revoked.as_ref()
-            }
+            Self::IdToken { not_revoked, .. }
+            | Self::PasswordTooOld { not_revoked }
+            | Self::AnswerLost { not_revoked, .. }
+            | Self::Stopped { not_revoked } => not_revoked.as_ref(),
             _ => None,
         }
     }
@@ -309,6 +343,12 @@ pub(super) async fn give_up(
     Some(not_revoked)
 }
 
+/// An answer was lost, and nothing has told since what was in it.
+pub(super) fn may_live_on(end: &str) -> NotRevoked {
+    tracing::warn!("a sign-in may live on at the provider, as an answer was lost: {end}");
+    NotRevoked::Failed("the answer that may have held it was lost".into())
+}
+
 /// Check discovery and make the address to open, for a redirect to
 /// `redirect_uri`. Nothing is opened, and nothing listens there yet.
 async fn begin(
@@ -355,21 +395,58 @@ async fn begin(
 
 /// Sign in with a browser on this machine (RFC 8252): listen on a free
 /// loopback port, open the browser, wait for its redirect and exchange the
-/// code.
+/// code ([`PendingSignIn::exchange`] says what a lost answer does).
+///
+/// Dropped once the browser is back, it can leave a sign-in that nobody holds:
+/// [`sign_in_or_stop`] is for that.
 pub async fn sign_in(
     http: &reqwest::Client,
     config: &ClientConfig,
     opener: &dyn BrowserOpener,
     options: &ListenerOptions,
 ) -> Result<SignedIn, SignInError> {
-    let listener = LoopbackListener::bind(config.redirect_port()).await;
-    let listener = listener.map_err(SignInError::Bind)?;
-    let pending = begin(http, config, listener.redirect_uri()).await?;
-    opener
-        .open(pending.authorize_url().expose())
-        .map_err(SignInError::Opener)?;
-    let code = listener.wait(&pending.expected, options).await?;
-    pending.finish(code).await
+    sign_in_or_stop(http, config, opener, options, std::future::pending()).await
+}
+
+/// [`sign_in`], until `stop` is ready: [`ctrl_c`](super::ctrl_c), say.
+/// While the browser is waited for, it then ends in [`SignInError::Stopped`] at
+/// once, as nothing has begun. After that the exchange is finished, and only
+/// then is `stop` looked at again: a sign-in that came is given up as
+/// [`ClientConfig::with_ending`] says, and where none did, the error is what the
+/// exchange ended in, [`SignInError::AnswerLost`] say.
+pub async fn sign_in_or_stop(
+    http: &reqwest::Client,
+    config: &ClientConfig,
+    opener: &dyn BrowserOpener,
+    options: &ListenerOptions,
+    stop: impl Future<Output = ()>,
+) -> Result<SignedIn, SignInError> {
+    let mut stop = pin!(stop);
+    let back = async {
+        let listener = LoopbackListener::bind(config.redirect_port()).await;
+        let listener = listener.map_err(SignInError::Bind)?;
+        let pending = begin(http, config, listener.redirect_uri()).await?;
+        opener
+            .open(pending.authorize_url().expose())
+            .map_err(SignInError::Opener)?;
+        let code = listener.wait(&pending.expected, options).await?;
+        Ok::<_, SignInError>((pending, code))
+    };
+    let (pending, code) = tokio::select! {
+        biased;
+        () = &mut stop => return Err(SignInError::Stopped { not_revoked: None }),
+        back = back => back?,
+    };
+    let signed_in = pending.finish(code).await?;
+    tokio::select! {
+        biased;
+        () = &mut stop => {}
+        () = ready(()) => return Ok(signed_in),
+    }
+    let (document, refresh_token) = (&signed_in.document, &signed_in.refresh_token);
+    let not_revoked = give_up(http, document, config, Some(refresh_token)).await;
+    signed_in.leave();
+    Err(SignInError::Stopped { not_revoked })
 }
 
 /// Sign in with a browser on another machine. The person opens
@@ -418,6 +495,14 @@ impl PendingSignIn {
 
     /// Exchange the code, and read whose account it was for. Run it to the
     /// end: an exchange dropped half-way can leave a sign-in nobody holds.
+    ///
+    /// So don't drop it when the person presses Ctrl-C: hear of that
+    /// afterwards, and give the sign-in up.
+    ///
+    /// When the answer is lost, it ends in [`SignInError::AnswerLost`]. If
+    /// [`ClientConfig::with_ending`] says [`Replaced::Revoke`], the provider is
+    /// asked once more with the same code before that, to end what the first
+    /// question may have begun: 8 seconds, and 8 more to end what comes.
     pub async fn exchange(self, code: PastedCode) -> Result<SignedIn, SignInError> {
         // One sign-in's code is no business of another's provider.
         if code.state != self.expected.state {
@@ -435,11 +520,19 @@ impl PendingSignIn {
             ("code_verifier", self.verifier.expose()),
         ];
         let endpoint = self.document.token(Rule::OnTheIssuersOrigin)?;
+        let ask = || token::request(self.http.post(endpoint.clone()), &endpoint, &form, DEADLINE);
         let now = unix_now();
-        let request = self.http.post(endpoint.clone());
-        let tokens = token::request(request, &endpoint, &form, DEADLINE)
-            .await
-            .map_err(SignInError::Exchange)?;
+        let tokens = match ask().await {
+            Err(why) if why.lost_an_answer() => {
+                let last = async {
+                    tokio::time::sleep(AGAIN).await;
+                    ask().await
+                };
+                let not_revoked = self.lost(&why, last).await;
+                return Err(SignInError::AnswerLost { why, not_revoked });
+            }
+            answer => answer.map_err(SignInError::Exchange)?,
+        };
         let asked = Asked {
             config: &self.config,
             nonce: Some(&self.nonce),
@@ -447,6 +540,38 @@ impl PendingSignIn {
             now,
         };
         SignedIn::from_tokens(&self.http, tokens, self.document, &asked).await
+    }
+
+    /// End what a lost answer may have held; or why it may live on. `last` asks
+    /// for the tokens once more.
+    async fn lost(
+        &self,
+        why: &TokenError,
+        last: impl Future<Output = Result<Tokens, TokenError>>,
+    ) -> Option<NotRevoked> {
+        // To use a code twice ends a sign-in, or at some providers all of the
+        // browser's: only where the app said that it may.
+        if self.config.ending() != Some(Replaced::Revoke) {
+            return Some(may_live_on(&why.to_string()));
+        }
+        match timeout(ENDING, last).await {
+            // Not for the app: a provider that is still at work on the lost
+            // question takes that one for the second use, and ends this.
+            Ok(Ok(tokens)) => {
+                let refresh_token = tokens.refresh_token.as_ref();
+                give_up(&self.http, &self.document, &self.config, refresh_token).await
+            }
+            // One that has run out is refused in the same words, and ends
+            // nothing. No code is older than its sign-in.
+            Ok(Err(last))
+                if last.oauth_error() == Some("invalid_grant")
+                    && self.began.elapsed() < CODE_LIFE =>
+            {
+                None
+            }
+            Ok(Err(last)) => Some(may_live_on(&last.to_string())),
+            Err(_) => Some(may_live_on("the provider took too long")),
+        }
     }
 }
 

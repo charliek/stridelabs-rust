@@ -20,6 +20,7 @@ mod credential;
 mod device;
 mod helps;
 mod id_token;
+mod interrupt;
 mod loopback;
 mod opener;
 mod pages;
@@ -34,6 +35,7 @@ pub use credential::{Credential, NotAToken, Tokens};
 pub use device::{begin_device, DeviceError, PendingDevice};
 pub use helps::Helps;
 pub use id_token::Account;
+pub use interrupt::{ctrl_c, listen_for_ctrl_c};
 pub use loopback::ListenerOptions;
 pub use opener::{local_browser, BrowserOpener, SystemOpener};
 pub use pages::Pages;
@@ -42,7 +44,8 @@ pub use session::{
     SignedOut,
 };
 pub use sign_in::{
-    begin_pasted, sign_in, CallbackError, PastedCode, PendingSignIn, SignInError, SignedIn,
+    begin_pasted, sign_in, sign_in_or_stop, CallbackError, PastedCode, PendingSignIn, SignInError,
+    SignedIn,
 };
 pub use store::{LoginFile, StoreError};
 pub use way::{NobodyHere, Place, Way, Wishes};

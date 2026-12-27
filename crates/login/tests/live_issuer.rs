@@ -30,6 +30,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -41,13 +42,13 @@ use base64::Engine;
 use futures_util::stream;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, COOKIE, LOCATION, ORIGIN, SET_COOKIE};
 use reqwest::redirect::Policy;
-use reqwest::Method;
+use reqwest::{Method, StatusCode};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use stridelabs_auth::AssertionSigner;
 use stridelabs_login::cli::{
-    begin_device, sign_in, ClientConfig, Clock, DeviceError, ListenerOptions, LoginFile, Pages,
-    PendingDevice, Replaced, Session, SessionError,
+    begin_device, begin_pasted, sign_in, sign_in_or_stop, ClientConfig, Clock, DeviceError,
+    ListenerOptions, LoginFile, Pages, PendingDevice, Replaced, Session, SessionError, SignInError,
 };
 use stridelabs_login::web::{ClientAuth, WebClient, WebSignIn};
 use url::Url;
@@ -232,6 +233,21 @@ impl Browser {
     }
 }
 
+/// Has that browser say yes, and go back to the app.
+fn opener(browser: &Browser) -> impl Fn(&str) -> std::io::Result<()> + Send + Sync {
+    let browser = browser.clone();
+    move |url: &str| {
+        let (browser, url) = (browser.clone(), url.to_owned());
+        tokio::spawn(async move {
+            let back = browser.approve(&url).await;
+            assert_eq!(back.host_str(), Some("127.0.0.1"));
+            let page = answer(http().get(back)).await;
+            assert!(page.status().is_success());
+        });
+        Ok(())
+    }
+}
+
 /// A clock an hour on: the access token stored by the right one is over.
 #[derive(Debug)]
 struct Later;
@@ -286,17 +302,7 @@ async fn helper_process() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a live issuer"]
 async fn a_command_line_signs_in() {
-    let browser = Browser::signed_in().await;
-    let opener = move |url: &str| -> std::io::Result<()> {
-        let (browser, url) = (browser.clone(), url.to_owned());
-        tokio::spawn(async move {
-            let back = browser.approve(&url).await;
-            assert_eq!(back.host_str(), Some("127.0.0.1"));
-            let page = answer(http().get(back)).await;
-            assert!(page.status().is_success());
-        });
-        Ok(())
-    };
+    let opener = opener(&Browser::signed_in().await);
     let options = ListenerOptions::new(Pages::new("Live test"));
     let options = options.with_timeout(Duration::from_secs(30));
     let config = cli_config().with_max_age(Duration::from_secs(300));
@@ -421,11 +427,24 @@ async fn the_device_grant() {
     assert!(out.not_revoked.is_none(), "{:?}", out.not_revoked);
 }
 
-/// A proxy that lets everything through but the first answer that holds
-/// tokens: it breaks off half-way through that one, and keeps its refresh token.
+/// A proxy that keeps the refresh token of the first answer that holds one, and
+/// lets everything through but for the one thing it does.
 #[derive(Clone, Default)]
 struct Lossy {
+    does: Does,
     kept: Arc<Mutex<Option<String>>>,
+    turned_away: Arc<AtomicBool>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Does {
+    /// Break off half-way through that answer.
+    #[default]
+    Drop,
+    /// Turn away the first question for tokens: the provider never sees it.
+    TurnAway,
+    /// Hold that answer back for a moment.
+    Hold,
 }
 
 impl Lossy {
@@ -448,6 +467,10 @@ impl Lossy {
         let issuer = required("ISSUER");
         let url = parts.uri.to_string();
         assert!(url.starts_with(&format!("{issuer}/")));
+        let first = url.ends_with("/token") && lossy.does == Does::TurnAway;
+        if first && !lossy.turned_away.swap(true, Ordering::SeqCst) {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
         let body = axum::body::to_bytes(body, 1 << 20).await.unwrap();
         let mut request = http().request(parts.method, url).body(body);
         for name in [CONTENT_TYPE, ACCEPT, AUTHORIZATION] {
@@ -461,9 +484,14 @@ impl Lossy {
         let held: Value = serde_json::from_slice(&body).unwrap_or_default();
         if let (Some(token), None) = (held["refresh_token"].as_str(), lossy.token()) {
             *lossy.kept.lock().unwrap() = Some(token.to_owned());
-            let broken = Err(std::io::Error::other("dropped"));
-            let half = stream::iter([Ok(body.slice(..body.len() / 2)), broken]);
-            return Body::from_stream(half).into_response();
+            if lossy.does == Does::Hold {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            if lossy.does == Does::Drop {
+                let broken = Err(std::io::Error::other("dropped"));
+                let half = stream::iter([Ok(body.slice(..body.len() / 2)), broken]);
+                return Body::from_stream(half).into_response();
+            }
         }
         (status, body).into_response()
     }
@@ -472,8 +500,8 @@ impl Lossy {
         self.kept.lock().unwrap().clone()
     }
 
-    /// When that answer has been lost.
-    async fn has_lost(&self) {
+    /// When that answer has come from the provider.
+    async fn has_it(&self) {
         while self.token().is_none() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -521,7 +549,7 @@ async fn the_device_grant_when_the_answer_is_lost() {
     let lossy = Lossy::default();
     let pending = begin_device(&lossy.client().await, &config).await.unwrap();
     browser.answer_device(&pending, "approve").await;
-    let stopped = pending.wait_or_stop(lossy.has_lost()).await.unwrap_err();
+    let stopped = pending.wait_or_stop(lossy.has_it()).await.unwrap_err();
     assert!(matches!(stopped, DeviceError::Stopped { .. }));
     assert_eq!(stopped.not_revoked(), None);
     assert!(!lossy.lived_on().await);
@@ -532,8 +560,77 @@ async fn the_device_grant_when_the_answer_is_lost() {
     browser.answer_device(&pending, "approve").await;
     tokio::select! {
         biased; // before it can ask again
-        () = lossy.has_lost() => {}
+        () = lossy.has_it() => {}
         ended = pending.wait() => panic!("{ended:?}"),
     }
     assert!(lossy.lived_on().await);
+}
+
+/// The same for the browser's code, brought back by pasting: the exchange is
+/// one for both ways.
+#[tokio::test]
+#[ignore = "needs a live issuer"]
+async fn a_browsers_code_when_the_answer_is_lost() {
+    let browser = Browser::signed_in().await;
+    let exchanged = |lossy: Lossy, ending| {
+        let browser = browser.clone();
+        async move {
+            let config = cli_config().with_ending(ending);
+            let pending = begin_pasted(&lossy.client().await, &config).await.unwrap();
+            let back = browser.approve(pending.authorize_url().expose()).await;
+            let code = pending.read_address(back.as_str()).unwrap();
+            pending.exchange(code).await
+        }
+    };
+
+    // Asked for twice, the provider ends what the code was used for.
+    let lossy = Lossy::default();
+    let lost = exchanged(lossy.clone(), Replaced::Revoke).await;
+    // Before anything can fail, as it ends what it finds.
+    assert!(!lossy.lived_on().await);
+    let lost = lost.unwrap_err();
+    assert!(matches!(lost, SignInError::AnswerLost { .. }), "{lost:?}");
+    assert_eq!(lost.not_revoked(), None);
+
+    // Not asked again, it lives on, and the app is told.
+    let lossy = Lossy::default();
+    let lost = exchanged(lossy.clone(), Replaced::Leave).await;
+    assert!(lossy.lived_on().await);
+    let lost = lost.unwrap_err();
+    assert!(matches!(lost, SignInError::AnswerLost { .. }), "{lost:?}");
+    assert!(lost.not_revoked().is_some());
+
+    // A question that never got there: what the second one brings is ended.
+    let lossy = Lossy {
+        does: Does::TurnAway,
+        ..Lossy::default()
+    };
+    let lost = exchanged(lossy.clone(), Replaced::Revoke).await;
+    assert!(!lossy.lived_on().await);
+    let lost = lost.unwrap_err();
+    assert!(matches!(lost, SignInError::AnswerLost { .. }), "{lost:?}");
+    assert_eq!(lost.not_revoked(), None);
+}
+
+/// Ctrl-C after the browser is back, while the tokens are on their way.
+#[tokio::test]
+#[ignore = "needs a live issuer"]
+async fn a_browser_sign_in_stopped_at_the_last_moment() {
+    let browser = Browser::signed_in().await;
+    let options = ListenerOptions::new(Pages::new("Live test"));
+    let options = options.with_timeout(Duration::from_secs(30));
+    for (ending, lives_on) in [(Replaced::Revoke, false), (Replaced::Leave, true)] {
+        let lossy = Lossy {
+            does: Does::Hold,
+            ..Lossy::default()
+        };
+        let http = lossy.client().await;
+        let config = cli_config().with_ending(ending);
+        let opener = opener(&browser);
+        let stopped = sign_in_or_stop(&http, &config, &opener, &options, lossy.has_it()).await;
+        assert_eq!(lossy.lived_on().await, lives_on);
+        let stopped = stopped.unwrap_err();
+        assert!(matches!(stopped, SignInError::Stopped { .. }));
+        assert_eq!(stopped.not_revoked().is_some(), lives_on);
+    }
 }
