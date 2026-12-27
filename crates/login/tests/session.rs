@@ -640,15 +640,7 @@ async fn a_provider_that_is_down_does_not_hold_up_a_sign_in() {
         lock.unwrap().try_lock().unwrap();
         Replaced::Revoke
     };
-    // Only once nothing is on its way: a paused clock runs on to the next
-    // timer while the network is waited for.
-    let asked = async {
-        while issuer.world().count("/revoke") == 0 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        tokio::time::pause();
-    };
-    let (done, ()) = tokio::join!(session.adopt_with(next, ending), asked);
+    let (done, ()) = tokio::join!(session.adopt_with(next, ending), issuer.pause_at("/revoke"));
     let done = done.unwrap();
     let late = NotRevoked::Failed("the provider took too long".into());
     assert_eq!(done.not_revoked, Some(late));
@@ -666,7 +658,8 @@ async fn a_request_has_two_tokens_at_the_most() {
     let _ = stored(&issuer, dir.path(), 900).await;
     assert!(credential.session().unwrap().login().unwrap().is_some());
     let mut tokens = credential.request();
-    let first = tokens.next().await.unwrap().unwrap();
+    let first = tokens.first().await.unwrap();
+    assert_eq!(tokens.first().await.unwrap(), first, "it counts once");
     assert_eq!(first.expose(), on_disk(dir.path(), "access_token"));
     let second = tokens.next().await.unwrap().unwrap();
     assert_ne!(first, second);
@@ -739,6 +732,45 @@ async fn signing_out_revokes_and_forgets() {
     let nowhere = dir.path().join("none");
     assert!(cli::session(&nowhere).sign_out().await.unwrap().is_none());
     assert!(!nowhere.exists(), "nothing is made to sign nobody out");
+}
+
+/// Not used, as anybody may hold it by now: which is why it has to end.
+#[tokio::test]
+async fn a_login_that_others_could_read_is_ended_too() {
+    let issuer = Issuer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let session = stored(&issuer, dir.path(), 900).await;
+    let open_up = || {
+        let path = file(dir.path()).path().to_owned();
+        fs::set_permissions(path, Permissions::from_mode(0o644)).unwrap();
+        on_disk(dir.path(), "refresh_token")
+    };
+    let first = open_up();
+    let unusable = session.access_token().await;
+    assert!(matches!(
+        unusable,
+        Err(SessionError::Store(StoreError::Unusable { .. }))
+    ));
+    let next = signed_in(&issuer).await;
+    let revoke = |_: &ClientConfig| Replaced::Revoke;
+    let done = session.adopt_with(next, revoke).await.unwrap();
+    assert_eq!(done.not_revoked, None);
+    assert_eq!(done.replaced.unwrap().account.subject, "u-ada");
+    assert!(!issuer.world().is_alive(&first));
+
+    // Where ending one ends others, the app is asked, as for any other.
+    let second = open_up();
+    let next = signed_in(&issuer).await;
+    let done = session.adopt_with(next, |_| Replaced::Leave).await.unwrap();
+    assert_eq!(done.not_revoked, Some(NotRevoked::Left));
+    assert!(issuer.world().is_alive(&second));
+
+    let last = open_up();
+    let out = session.sign_out().await.unwrap().unwrap();
+    assert_eq!(out.not_revoked, None);
+    assert_eq!(out.account.unwrap().subject, "u-ada");
+    assert!(!issuer.world().is_alive(&last));
+    assert!(!file(dir.path()).path().exists());
 }
 
 #[tokio::test]

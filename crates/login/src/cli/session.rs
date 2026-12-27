@@ -19,6 +19,7 @@
 //! The lock is for one change (a refresh, a new sign-in, a sign-out), never
 //! for the life of a process.
 
+use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -53,8 +54,8 @@ const PAUSE: Duration = Duration::from_secs(1);
 /// How long the lock is waited for.
 const LOCK: Duration = Duration::from_secs(45);
 
-/// How long the provider of a replaced login has to end it. The person is
-/// signed in by then and waits for nothing else.
+/// How long a provider has to end a sign-in while the person waits for nothing
+/// else: they are signed in with another by then, or this one was refused.
 const ENDING: Duration = Duration::from_secs(8);
 
 /// The access token's life when the provider does not say.
@@ -137,7 +138,8 @@ pub enum NotRevoked {
     NoEndpoint,
     #[error("the login file could not be read: {0}")]
     Unreadable(String),
-    /// The app chose [`Replaced::Leave`].
+    /// The app chose [`Replaced::Leave`], or said nothing in
+    /// [`ClientConfig::with_ending`].
     #[error("it was left to run out")]
     Left,
     #[error("{0}")]
@@ -436,12 +438,7 @@ impl Session {
             Err(err) => (None, Some(NotRevoked::Unreadable(err.to_string()))),
             Ok(Some(login)) => {
                 let not_revoked = match ending(&login.config) {
-                    Replaced::Revoke => timeout(ENDING, self.revoke_stored(&login))
-                        .await
-                        .unwrap_or_else(|_| {
-                            Err(NotRevoked::Failed("the provider took too long".into()))
-                        })
-                        .err(),
+                    Replaced::Revoke => in_time(self.revoke_stored(&login)).await.err(),
                     Replaced::Leave => Some(NotRevoked::Left),
                 };
                 (Some(LoginDetails::of(login)), not_revoked)
@@ -504,7 +501,7 @@ impl Session {
         signed_in: &SignedIn,
     ) -> Result<Result<Option<StoredLogin>, StoreError>, StoreError> {
         let locked = self.file.lock(LOCK).await?;
-        let before = locked.read();
+        let before = locked.read_to_end_it();
         locked.reserve()?.commit(&StoredLogin {
             config: signed_in.config.clone(),
             account: signed_in.account.clone(),
@@ -518,9 +515,8 @@ impl Session {
     /// Give up a sign-in that was never stored.
     pub async fn discard(&self, mut signed_in: SignedIn) -> Result<(), NotRevoked> {
         let client_id = signed_in.config.client_id();
-        let ended = self
-            .revoke(&signed_in.document, client_id, &signed_in.refresh_token)
-            .await;
+        let (document, token) = (&signed_in.document, &signed_in.refresh_token);
+        let ended = revoke(&self.http, document, client_id, token).await;
         // Ended, or the caller is told that it isn't.
         signed_in.fate.decide();
         ended
@@ -536,7 +532,7 @@ impl Session {
         // Even with no login there: a sign-in that was killed as it was stored
         // can have left its tokens, and whoever takes the lock sweeps them.
         let locked = self.file.lock(LOCK).await?;
-        let outcome = match locked.read() {
+        let outcome = match locked.read_to_end_it() {
             Ok(None) => return Ok(None),
             Ok(Some(login)) => SignedOut {
                 not_revoked: self.revoke_stored(&login).await.err(),
@@ -554,37 +550,45 @@ impl Session {
     async fn revoke_stored(&self, login: &StoredLogin) -> Result<(), NotRevoked> {
         let document = self.document(login).await;
         let document = document.map_err(|err| NotRevoked::Failed(err.to_string()))?;
-        self.revoke(&document, login.config.client_id(), &login.refresh_token)
-            .await
+        let client_id = login.config.client_id();
+        revoke(&self.http, &document, client_id, &login.refresh_token).await
     }
+}
 
-    /// RFC 7009, on the refresh token: that ends the sign-in. An access token
-    /// already handed out works to its end.
-    async fn revoke(
-        &self,
-        document: &Document,
-        client_id: &str,
-        refresh_token: &Secret,
-    ) -> Result<(), NotRevoked> {
-        let failed = |why: String| NotRevoked::Failed(why);
-        let endpoint = document
-            .revocation()
-            .map_err(|err| failed(err.to_string()))?
-            .ok_or(NotRevoked::NoEndpoint)?;
-        let pairs = [
-            ("token", refresh_token.expose()),
-            ("token_type_hint", "refresh_token"),
-            ("client_id", client_id),
-        ];
-        let request = form(self.http.post(endpoint.clone()), &pairs);
-        let answer = send(request, &endpoint, DEADLINE).await;
-        let answer = answer.map_err(|err| failed(err.to_string()))?;
-        if answer.is_success() {
-            Ok(())
-        } else {
-            Err(failed(refusal(&answer).to_string()))
-        }
+/// RFC 7009, on the refresh token: that ends the sign-in. An access token
+/// already handed out works to its end.
+pub(super) async fn revoke(
+    http: &reqwest::Client,
+    document: &Document,
+    client_id: &str,
+    refresh_token: &Secret,
+) -> Result<(), NotRevoked> {
+    let failed = |why: String| NotRevoked::Failed(why);
+    let endpoint = document
+        .revocation()
+        .map_err(|err| failed(err.to_string()))?
+        .ok_or(NotRevoked::NoEndpoint)?;
+    let pairs = [
+        ("token", refresh_token.expose()),
+        ("token_type_hint", "refresh_token"),
+        ("client_id", client_id),
+    ];
+    let request = form(http.post(endpoint.clone()), &pairs);
+    let answer = send(request, &endpoint, DEADLINE).await;
+    let answer = answer.map_err(|err| failed(err.to_string()))?;
+    if answer.is_success() {
+        Ok(())
+    } else {
+        Err(failed(refusal(&answer).to_string()))
     }
+}
+
+/// `ended`, if it comes to that within [`ENDING`].
+pub(super) async fn in_time(
+    ended: impl Future<Output = Result<(), NotRevoked>>,
+) -> Result<(), NotRevoked> {
+    let late = |_| Err(NotRevoked::Failed("the provider took too long".into()));
+    timeout(ENDING, ended).await.unwrap_or_else(late)
 }
 
 fn expiry(asked_at: u64, life: Option<Duration>) -> u64 {

@@ -88,34 +88,46 @@ leaving for the other address at all.
 
 ```rust,no_run
 use stridelabs_login::cli::{
-    begin_device, sign_in, Account, ClientConfig, Credential, ListenerOptions, LocalNames,
-    LoginFile, NotKept, NotRevoked, Pages, Place, Replaced, Session, SignedIn, SystemOpener, Way, Wishes,
+    begin_device, sign_in, Account, ClientConfig, Credential, DeviceError, ListenerOptions,
+    LocalNames, LoginFile, NotKept, NotRevoked, Pages, Place, Replaced, Session, SignInError,
+    SignedIn, SystemOpener, Way, Wishes,
 };
 # use stridelabs_login::Secret;
 # fn confirmed(_: &Account) -> bool { true }
 # fn whoami(_: &Secret) -> Result<String, String> { Ok("Ada".into()) }
 # fn send(_: &Secret) -> u16 { 200 }
 # async fn paste(_: &reqwest::Client, _: &ClientConfig)
-# -> Result<SignedIn, Box<dyn std::error::Error>> { Err("".into()) }
+# -> Result<SignedIn, SignInError> { Err(SignInError::NoRefreshToken) }
 
 # async fn example(http: reqwest::Client, dir: std::path::PathBuf, wishes: Wishes, named: Option<&str>)
 # -> Result<(), Box<dyn std::error::Error>> {
 let server = "https://app.example";
 let config = ClientConfig::new("https://auth.example", "app-cli", "openid email offline_access")?
-    .with_resource_at(server, named, LocalNames::Distinct)?;
+    .with_resource_at(server, named, LocalNames::Distinct)?
+    .with_ending(Replaced::Revoke); // a sign-in that the crate refuses
 let session = Session::new(http.clone(), LoginFile::new(dir, server));
+
+let lives_on = |why: Option<&NotRevoked>| {
+    if let Some(why) = why {
+        eprintln!("A sign-in was not ended at the provider: {why}");
+    }
+};
 
 // `app login`: the way that suits, and the next one where it won't do
 let place = Place::look();
 let mut way = Way::choose(&wishes, &place)?;
 let signed_in = loop {
+    let failed = |why: SignInError| {
+        lives_on(why.not_revoked());
+        why
+    };
     way = match way {
         Way::Browser => {
             let opener = SystemOpener::telling(|url| eprintln!("Sign in here:\n\n  {url}\n"));
             let options = ListenerOptions::new(Pages::new("App"));
             match sign_in(&http, &config, &opener, &options).await {
                 Ok(done) => break done,
-                Err(why) => why.instead().ok_or(why)?,
+                Err(why) => why.instead().ok_or(failed(why))?,
             }
         }
         Way::Code => {
@@ -126,11 +138,12 @@ let signed_in = loop {
             };
             match done.await {
                 Ok(done) => break done,
+                Err(DeviceError::SignIn(why)) => return Err(failed(why).into()),
                 Err(why) => why.instead(&place)?.ok_or(why)?,
             }
         }
         // `begin_pasted`, and a question until the address is the right one
-        Way::Paste => break paste(&http, &config).await?,
+        Way::Paste => break paste(&http, &config).await.map_err(failed)?,
     };
 };
 // Is it the right account, and does the app's own server take it?
@@ -138,22 +151,17 @@ let agreed = match wishes.yes || confirmed(&signed_in.account) {
     true => whoami(signed_in.access_token()),
     false => Err("the sign-in was not kept".into()),
 };
-let lives_on = |why: Option<NotRevoked>| {
-    if let Some(why) = why {
-        eprintln!("A sign-in was not ended at the provider: {why}");
-    }
-};
 match session.settle(signed_in, |_| Replaced::Revoke, agreed).await {
     Ok(kept) => {
-        lives_on(kept.adopted.not_revoked);
+        lives_on(kept.adopted.not_revoked.as_ref());
         println!("Signed in as {}", kept.answer);
     }
     Err(NotKept::Refused { why, not_revoked, .. }) => {
-        lives_on(not_revoked);
+        lives_on(not_revoked.as_ref());
         return Err(why.into());
     }
     Err(NotKept::NotStored(not_adopted)) => {
-        lives_on(not_adopted.not_revoked);
+        lives_on(not_adopted.not_revoked.as_ref());
         return Err(not_adopted.why.into());
     }
 }
@@ -208,6 +216,11 @@ if let Some(out) = session.sign_out().await? {
   stored. It is told whose the old login was and whether either lives on at the
   provider. An old login's provider has 8 seconds to end it; the new one is
   stored by then, so an app can say from `ending` what it is waiting for.
+- **The crate refuses some sign-ins itself**, as when the ID token is another
+  client's or the password too old. The provider has begun it by then and the app
+  never holds it, so say beforehand what becomes of it: `with_ending`, with the
+  answer that `ending` gives for this provider. `SignInError::not_revoked` tells
+  why it lives on, if it does. Without `with_ending` it always does.
 - **What helps against an error** is `helps()`: signing in, waiting, telling
   whoever runs the app, or none of these. The exit code and the words are the
   app's.
@@ -228,6 +241,13 @@ if let Some(out) = session.sign_out().await? {
   token is good for.
 - **On a current-thread runtime, let a call that has begun come back** before
   the program ends: the refresh runs on a task that ends with the runtime.
+- **A program that isn't async itself** runs each call to its end on one runtime
+  that it keeps, since a client's connections belong to a runtime. Between two
+  calls nothing runs there, and a person may take minutes to paste an address: so
+  nothing notices that the provider, or a proxy before it, let a kept connection
+  go. Give the crate a client that keeps none, `pool_max_idle_per_host(0)`: a
+  connection that went without a word takes the next request with it, and with
+  that the sign-in.
 
 ### The login file
 

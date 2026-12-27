@@ -138,15 +138,31 @@ impl LoginFile {
         }
     }
 
-    /// Read the login. Nothing about the file is trusted until it has been
-    /// opened, so that what was checked is what is read.
+    /// Read the login, to use it.
     pub(crate) fn read(&self) -> Result<Option<StoredLogin>, StoreError> {
+        // As ssh treats a private key: a token others could have read is
+        // refused rather than used.
+        self.open(0o077)
+    }
+
+    /// Nothing about the file is trusted until it has been opened, so that
+    /// what was checked is what is read. It is refused if its mode has any of
+    /// `forbidden`.
+    fn open(&self, forbidden: u32) -> Result<Option<StoredLogin>, StoreError> {
         let file = match open_options().read(true).open(&self.path) {
             Ok(file) => file,
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
             // The same error can be about a directory above it.
             Err(err) if is_symlink(&err) && self.path.is_symlink() => {
                 return Err(self.unusable("is a symbolic link"));
+            }
+            // The file's own mode, and not that of a directory above it, which
+            // would keep its metadata from being read too.
+            Err(err)
+                if err.kind() == ErrorKind::PermissionDenied
+                    && fs::symlink_metadata(&self.path).is_ok_and(|found| !found.is_dir()) =>
+            {
+                return Err(self.unusable("can't be read, by its mode or its owner"));
             }
             Err(err) => return Err(self.io(err)),
         };
@@ -161,10 +177,8 @@ impl LoginFile {
         if !is_ours(&found) {
             return Err(self.unusable("belongs to another user"));
         }
-        // As ssh treats a private key: a token others could have read is
-        // refused rather than used.
         let mode = found.permissions().mode() & 0o777;
-        if mode & 0o077 != 0 {
+        if mode & forbidden != 0 {
             let why = format!("can be read or changed by others (mode {mode:o}, not 600)");
             return Err(self.unusable(why));
         }
@@ -276,6 +290,14 @@ impl Drop for LockedLogin<'_> {
 impl LockedLogin<'_> {
     pub fn read(&self) -> Result<Option<StoredLogin>, StoreError> {
         self.file.read()
+    }
+
+    /// Read the login only to have the provider end it. One that others could
+    /// read is too open to be used, and has to be ended all the more. One that
+    /// they could write is not read for this either: it may be their words, and
+    /// it says which provider is asked.
+    pub fn read_to_end_it(&self) -> Result<Option<StoredLogin>, StoreError> {
+        self.file.open(0o022)
     }
 
     /// Make room for the next login before anything is spent on getting it:
@@ -596,7 +618,41 @@ mod tests {
         for loose in [0o640, 0o604, 0o620, 0o644] {
             fs::set_permissions(file.path(), Permissions::from_mode(loose)).unwrap();
             assert!(unusable(&file).contains(&format!("mode {loose:o}")));
+            let locked = file.lock(NOW).await.unwrap();
+            // To end it, unless they could have written it.
+            match locked.read_to_end_it() {
+                Ok(found) => assert_eq!((found, loose & 0o022), (Some(login("rt-1")), 0)),
+                Err(_) => assert_eq!(loose, 0o620),
+            }
         }
+    }
+
+    /// Signing in again replaces it, so it is no matter for `Io`.
+    #[tokio::test]
+    async fn a_login_its_owner_may_not_read_is_unusable() {
+        assert!(
+            !rustix::process::geteuid().is_root(),
+            "root may read anything: run this as another user"
+        );
+        let top = tempfile::tempdir().unwrap();
+        let dir = top.path().join("logins");
+        let file = LoginFile::new(&dir, "a");
+        save(&file, &login("rt-1")).await;
+        fs::set_permissions(file.path(), Permissions::from_mode(0o000)).unwrap();
+        assert!(unusable(&file).contains("can't be read"));
+        save(&file, &login("rt-2")).await;
+        assert_eq!(file.read().unwrap(), Some(login("rt-2")));
+
+        // Nor does it mend a directory that can't be entered, or one here.
+        fs::set_permissions(top.path(), Permissions::from_mode(0o000)).unwrap();
+        let above = file.read();
+        fs::set_permissions(top.path(), Permissions::from_mode(0o700)).unwrap();
+        assert!(matches!(above, Err(StoreError::Io { .. })), "{above:?}");
+        fs::remove_file(file.path()).unwrap();
+        fs::create_dir(file.path()).unwrap();
+        fs::set_permissions(file.path(), Permissions::from_mode(0o000)).unwrap();
+        let in_its_place = file.read();
+        assert!(matches!(in_its_place, Err(StoreError::Io { .. })));
     }
 
     #[tokio::test]

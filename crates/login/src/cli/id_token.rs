@@ -77,6 +77,20 @@ pub(crate) struct Asked<'a> {
     pub now: u64,
 }
 
+/// Why an ID token is not believed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Doubt {
+    /// All is right but the password's age.
+    OldPassword,
+    Other(&'static str),
+}
+
+impl From<&'static str> for Doubt {
+    fn from(why: &'static str) -> Self {
+        Self::Other(why)
+    }
+}
+
 /// Clock skew allowed on the expiry, and on the age of the password.
 const LEEWAY: f64 = 60.0;
 
@@ -84,7 +98,7 @@ const LEEWAY: f64 = 60.0;
 /// is not checked: the TLS connection to the provider vouches for it (OpenID
 /// Connect Core, 3.1.3.7, rule 6). An error says which claim was wrong and
 /// quotes nothing.
-pub(crate) fn account(id_token: &Secret, asked: &Asked<'_>) -> Result<Account, &'static str> {
+pub(crate) fn account(id_token: &Secret, asked: &Asked<'_>) -> Result<Account, Doubt> {
     let payload = id_token.expose().split('.').nth(1).unwrap_or_default();
     let claims: Claims = URL_SAFE_NO_PAD
         .decode(payload)
@@ -93,30 +107,30 @@ pub(crate) fn account(id_token: &Secret, asked: &Asked<'_>) -> Result<Account, &
         .ok_or("it cannot be read")?;
     let client = asked.config.client_id();
     if claims.iss != asked.config.issuer() {
-        return Err("it is from another issuer");
+        return Err("it is from another issuer".into());
     }
     if !claims.aud.is_for(client, claims.azp.as_deref()) {
-        return Err("it is for another client");
+        return Err("it is for another client".into());
     }
     if claims.exp + LEEWAY <= asked.now as f64 {
-        return Err("it has expired (is this machine's clock right?)");
+        return Err("it has expired (is this machine's clock right?)".into());
     }
     if let Some(nonce) = asked.nonce {
         if !claims.nonce.is_some_and(|sent| nonce.matches(&sent)) {
-            return Err("it belongs to another sign-in");
+            return Err("it belongs to another sign-in".into());
         }
     }
+    let mut aged = false;
     if let Some((max_age, elapsed)) = asked.max_age {
         // Both times are the provider's, so this machine's clock is not in
         // it. The person may have taken a while between the password and the
         // last page.
         let oldest = claims.iat - max_age.saturating_add(elapsed).as_secs_f64() - LEEWAY;
         let newest = claims.iat + LEEWAY;
-        if !claims
-            .auth_time
-            .is_some_and(|at| (oldest..=newest).contains(&at))
-        {
-            return Err("it does not say that the password was given recently");
+        match claims.auth_time {
+            Some(at) if (oldest..=newest).contains(&at) => {}
+            Some(at) if at < oldest => aged = true,
+            _ => return Err("it does not say when the password was given".into()),
         }
     }
     let account = Account {
@@ -124,7 +138,12 @@ pub(crate) fn account(id_token: &Secret, asked: &Asked<'_>) -> Result<Account, &
         email: claims.email,
         name: claims.name,
     };
-    account.checked()
+    let account = account.checked()?;
+    // Last: then nothing else is wrong, and a new sign-in helps.
+    match aged {
+        true => Err(Doubt::OldPassword),
+        false => Ok(account),
+    }
 }
 
 #[cfg(test)]
@@ -149,7 +168,10 @@ mod tests {
             max_age: max_age.map(|(age, elapsed)| (seconds(age), seconds(elapsed))),
             now: 900,
         };
-        account(&Secret::new(token), &asked)
+        account(&Secret::new(token), &asked).map_err(|doubt| match doubt {
+            Doubt::OldPassword => "an old password",
+            Doubt::Other(why) => why,
+        })
     }
 
     fn read(over: Value) -> Result<Account, &'static str> {
@@ -204,9 +226,15 @@ mod tests {
         // Asked for 100 seconds, and the sign-in took 50: 890 - 150 - 60.
         let aged = |auth_time| read_as(json!({ "auth_time": auth_time }), Some((100, 50)));
         assert!(aged(json!(680)).is_ok());
-        for old in [json!(679), json!(null), json!(951)] {
-            assert!(aged(old).unwrap_err().contains("password"));
+        assert_eq!(aged(json!(679)), Err("an old password"));
+        // Signing in again doesn't help against these.
+        for untold in [json!(null), json!(951)] {
+            assert!(aged(untold).unwrap_err().contains("does not say when"));
         }
+        let old_and_wrong = json!({ "auth_time": 1, "sub": "" });
+        assert!(read_as(old_and_wrong, Some((100, 50)))
+            .unwrap_err()
+            .contains("nobody"));
         assert!(read(json!({ "auth_time": 1 })).is_ok(), "not asked for");
     }
 }

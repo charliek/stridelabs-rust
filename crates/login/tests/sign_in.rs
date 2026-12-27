@@ -10,7 +10,8 @@ use common::{client, Fault, Issuer, RESOURCE};
 use serde_json::json;
 use std::time::Duration;
 use stridelabs_login::cli::{
-    begin_pasted, sign_in, CallbackError, ClientConfig, ListenerOptions, Pages, SignInError,
+    begin_device, begin_pasted, sign_in, CallbackError, ClientConfig, DeviceError, ListenerOptions,
+    NotRevoked, Pages, Replaced, SignInError, Way,
 };
 use stridelabs_login::{DiscoveryError, TokenError, TransportError};
 
@@ -323,16 +324,119 @@ async fn an_id_token_that_is_not_this_sign_ins_is_refused() {
         (json!({ "nonce": "other" }), "another sign-in"),
         (json!({ "sub": null }), "read"),
         (json!({ "auth_time": null }), "password"),
-        (json!({ "auth_time": 1 }), "password"),
     ] {
         let issuer = Issuer::start().await;
         issuer.world().claims = claims.clone();
         let config = config(&issuer).with_max_age(five_minutes);
         match browser_sign_in(&issuer, &config).await {
-            Err(SignInError::IdToken(e)) if e.contains(why) => {}
+            Err(SignInError::IdToken { why: e, .. }) if e.contains(why) => {}
             other => panic!("{claims}: {other:?}"),
         }
     }
+}
+
+/// Sign in that way, against a provider whose answer is refused.
+async fn refused(way: Way, issuer: &Issuer, config: &ClientConfig) -> SignInError {
+    let done = match way {
+        Way::Browser => browser_sign_in(issuer, config).await,
+        Way::Paste => {
+            let pending = begin_pasted(&client(), config).await.unwrap();
+            let back = issuer.browse(pending.authorize_url().expose()).await;
+            let code = pending.read_address(back.as_str()).unwrap();
+            pending.exchange(code).await
+        }
+        Way::Code => {
+            let pending = begin_device(&client(), config).await.unwrap();
+            match pending.wait().await {
+                Err(DeviceError::SignIn(why)) => Err(why),
+                other => panic!("{other:?}"),
+            }
+        }
+    };
+    done.unwrap_err()
+}
+
+/// The provider has begun it by then, and the app never holds it: what becomes
+/// of it was said before, and what did is in the error.
+#[tokio::test]
+async fn a_sign_in_that_is_refused_is_given_up_as_the_app_said() {
+    let another = json!({ "sub": "u-\u{1b}[2J", "auth_time": null });
+    let old = json!({ "auth_time": 1 });
+    let mut cases = tokio::task::JoinSet::new();
+    for way in [Way::Browser, Way::Paste, Way::Code] {
+        for ending in [Some(Replaced::Revoke), Some(Replaced::Leave), None] {
+            for claims in [another.clone(), old.clone()] {
+                let aged = claims == old;
+                // A code is asked for with no `max_age`.
+                if aged && way == Way::Code {
+                    continue;
+                }
+                cases.spawn(async move {
+                    let case = format!("{way:?} {ending:?} {claims}");
+                    let issuer = Issuer::start().await;
+                    issuer.world().claims = claims;
+                    let mut asking = config(&issuer).with_max_age(Duration::from_secs(300));
+                    if let Some(ending) = ending {
+                        asking = asking.with_ending(ending);
+                    }
+                    let refused = refused(way, &issuer, &asking).await;
+                    let too_old = matches!(refused, SignInError::PasswordTooOld { .. });
+                    let other = matches!(refused, SignInError::IdToken { .. });
+                    assert_eq!((too_old, other), (aged, !aged), "{case}");
+                    if ending == Some(Replaced::Revoke) {
+                        assert_eq!(refused.not_revoked(), None, "{case}");
+                        let token = issuer.world().last("/revoke").1["token"].clone();
+                        assert!(token.starts_with("rt-canary"), "{case}");
+                        assert!(!issuer.world().is_alive(&token), "{case}");
+                    } else {
+                        assert_eq!(refused.not_revoked(), Some(&NotRevoked::Left), "{case}");
+                        assert_eq!(issuer.world().count("/revoke"), 0, "{case}");
+                    }
+                });
+            }
+        }
+    }
+    assert_eq!(cases.len(), 15);
+    while let Some(case) = cases.join_next().await {
+        case.unwrap();
+    }
+
+    // Nor is one lost that comes with no ID token at all.
+    let issuer = Issuer::start().await;
+    let ending = config(&issuer).with_ending(Replaced::Revoke);
+    issuer.world().tokens = json!({ "id_token": null });
+    let without = refused(Way::Paste, &issuer, &ending).await;
+    assert!(matches!(without, SignInError::IdToken { .. }));
+    assert_eq!(without.not_revoked(), None);
+    let token = issuer.world().last("/revoke").1["token"].clone();
+    assert!(token.starts_with("rt-canary") && !issuer.world().is_alive(&token));
+
+    // Why it could not be ended is said.
+    issuer.world().tokens = json!({});
+    issuer.world().claims = another;
+    issuer.world().document = json!({ "revocation_endpoint": null });
+    let no_way = refused(Way::Paste, &issuer, &ending).await;
+    assert_eq!(no_way.not_revoked(), Some(&NotRevoked::NoEndpoint));
+    // There is nothing to end where nothing lasts.
+    issuer.world().tokens = json!({ "refresh_token": null });
+    let nothing = refused(Way::Paste, &issuer, &ending).await;
+    assert!(matches!(nothing, SignInError::IdToken { .. }));
+    assert_eq!(nothing.not_revoked(), None);
+}
+
+/// Nobody is kept waiting for more than 8 seconds to be told that it failed.
+#[tokio::test]
+async fn a_refusal_does_not_wait_for_a_provider_that_is_down() {
+    let issuer = Issuer::start().await;
+    issuer.world().claims = json!({ "nonce": "other" });
+    issuer.world().slow = Duration::from_secs(60);
+    let ending = config(&issuer).with_ending(Replaced::Revoke);
+    let (refused, ()) = tokio::join!(
+        browser_sign_in(&issuer, &ending),
+        issuer.pause_at("/revoke")
+    );
+    let late = NotRevoked::Failed("the provider took too long".into());
+    assert_eq!(refused.unwrap_err().not_revoked(), Some(&late));
 }
 
 #[tokio::test]
@@ -361,7 +465,7 @@ async fn an_exchange_that_fails_says_so_and_happens_once() {
     assert!(matches!(none, Err(SignInError::NoRefreshToken)));
     issuer.world().tokens = json!({ "id_token": null });
     let none = browser_sign_in(&issuer, &config(&issuer)).await;
-    assert!(matches!(none, Err(SignInError::IdToken(_))));
+    assert!(matches!(none, Err(SignInError::IdToken { .. })));
 }
 
 /// Nothing a program is likely to print shows a token, a code, a verifier or
