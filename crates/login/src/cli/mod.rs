@@ -32,7 +32,7 @@ mod way;
 pub use clock::{Clock, SystemClock};
 pub use config::{ClientConfig, LocalNames, ResourceError};
 pub use credential::{Credential, NotAToken, Tokens};
-pub use device::{begin_device, DeviceError, PendingDevice};
+pub use device::{begin_device, begin_device_or_stop, DeviceError, PendingDevice};
 pub use helps::Helps;
 pub use id_token::Account;
 pub use interrupt::{ctrl_c, listen_for_ctrl_c};
@@ -44,8 +44,8 @@ pub use session::{
     SignedOut,
 };
 pub use sign_in::{
-    begin_pasted, sign_in, sign_in_or_stop, CallbackError, PastedCode, PendingSignIn, SignInError,
-    SignedIn,
+    begin_pasted, begin_pasted_or_stop, sign_in, sign_in_or_stop, CallbackError, PastedCode,
+    PendingSignIn, SignInError, SignedIn,
 };
 pub use store::{LoginFile, StoreError};
 pub use way::{NobodyHere, Place, Way, Wishes};

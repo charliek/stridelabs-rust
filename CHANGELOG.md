@@ -48,6 +48,18 @@ turns the algorithm on.
 later; jsonwebtoken already brought it, so no crate joins the graph.
 `client-assertion` still gates `AssertionSigner`.
 
+### stridelabs-login: the first question to the provider can be stopped
+
+Additive (feature `cli`).
+
+- **`begin_device_or_stop` and `begin_pasted_or_stop`** are `begin_device` and
+  `begin_pasted` until `stop` is ready, and then end in `Stopped` at once. Without
+  them, an app that had called `listen_for_ctrl_c` went on after a press while the
+  provider was slow to answer: a code or an address was still shown.
+
+**What each app changes.** Nothing to compile. These two in place of the plain ones,
+if it listens for Ctrl-C and doesn't race them itself.
+
 ### stridelabs-login: no sign-in left behind by the browser's code
 
 Additive (feature `cli`), for signing in with a browser here and by pasting.

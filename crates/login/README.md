@@ -88,10 +88,9 @@ leaving for the other address at all.
 
 ```rust,no_run
 use stridelabs_login::cli::{
-    begin_device, ctrl_c, listen_for_ctrl_c, sign_in_or_stop, Account, ClientConfig, Credential,
-    ListenerOptions,
-    LocalNames, LoginFile, NotKept, NotRevoked, Pages, Place, Replaced, Session, SignInError,
-    SignedIn, SystemOpener, Way, Wishes,
+    begin_device_or_stop, ctrl_c, listen_for_ctrl_c, sign_in_or_stop, Account, ClientConfig,
+    Credential, ListenerOptions, LocalNames, LoginFile, NotKept, NotRevoked, Pages, Place,
+    Replaced, Session, SignInError, SignedIn, SystemOpener, Way, Wishes,
 };
 # use stridelabs_login::Secret;
 # async fn confirmed(_: &Account) -> bool { true }
@@ -135,7 +134,7 @@ let signed_in = loop {
         }
         Way::Code => {
             let done = async {
-                let pending = begin_device(&http, &config).await?;
+                let pending = begin_device_or_stop(&http, &config, ctrl_c()).await?;
                 eprintln!("Open {} and type {}", pending.verification_uri(), pending.user_code());
                 pending.wait_or_stop(ctrl_c()).await
             };
@@ -147,7 +146,7 @@ let signed_in = loop {
                 }
             }
         }
-        // `begin_pasted`, and a question until the address is the right one
+        // `begin_pasted_or_stop`, and a question until the address is the right one
         Way::Paste => break paste(&http, &config).await.map_err(failed)?,
     };
 };
@@ -244,9 +243,14 @@ if let Some(out) = session.sign_out().await? {
   `listen_for_ctrl_c(note, exit_code)`, called before the code or the address is
   shown, listens for the whole program from then on, and `ctrl_c()` is ready once the
   key was pressed, also if that was before anybody asked.
-  - Pass it to `sign_in_or_stop` and `wait_or_stop`. A question on its way is heard
-    out, and what comes is ended if `with_ending` says so. `not_revoked` tells what
-    may be left. `PendingSignIn::exchange` runs to its end: ask for a Ctrl-C after it.
+  - Pass it to `sign_in_or_stop`, `begin_device_or_stop`, `wait_or_stop` and
+    `begin_pasted_or_stop`. The plain `begin_device` and `begin_pasted` hear of no
+    key: race them yourself, or a slow provider holds the program after a press.
+  - Once a sign-in may have begun, a question on its way is heard out, and what comes
+    is ended if `with_ending` says so. `not_revoked` tells what may be left.
+  - `PendingSignIn::exchange` and all of `Session` (`settle` above all, which can wait
+    45 seconds for the login file) hear of no key and run to their end. Never race or
+    drop them, as that can leave a sign-in behind: ask for a Ctrl-C after `exchange`.
   - Ask at every later step too, as the key no longer ends the program by itself: at a
     prompt, at the question whose account it is, while the app's server is asked. It
     is a "no" there, and `settle` then gives the sign-in up. A question that blocks

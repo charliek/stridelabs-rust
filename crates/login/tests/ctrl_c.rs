@@ -11,7 +11,7 @@ use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
 
 use rustix::fs::{fcntl_setfl, OFlags};
-use rustix::pipe::{pipe_with, PipeFlags};
+use rustix::pipe::pipe;
 use rustix::process::{getrlimit, kill_process, setrlimit, Pid, Resource, Rlimit, Signal};
 use rustix::pty::{grantpt, openpt, ptsname, unlockpt, OpenptFlags};
 use rustix::stdio::dup2_stdout;
@@ -58,7 +58,8 @@ async fn one_that_listens() {
 
 /// Have a stdout that nobody reads, and that holds no more.
 fn stall() {
-    let (read, write) = pipe_with(PipeFlags::NONBLOCK).unwrap();
+    let (read, write) = pipe().unwrap();
+    fcntl_setfl(&write, OFlags::NONBLOCK).unwrap();
     let mut write = File::from(write);
     fill(&mut write);
     fcntl_setfl(&write, OFlags::empty()).unwrap();
