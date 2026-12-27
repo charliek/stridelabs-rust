@@ -207,8 +207,11 @@ async fn a_token_that_still_works_is_used_when_the_lock_is_not_to_be_had() {
     let issuer = Issuer::start().await;
     for left in [DUE, OVER] {
         let dir = tempfile::tempdir().unwrap();
+        let session = stored(&issuer, dir.path(), left).await;
+        // Stopped only now: before the sign-in, a token that has ended could
+        // have a second left by this clock.
         let clock = Arc::new(Moved(Mutex::new(SystemTime::now())));
-        let session = stored(&issuer, dir.path(), left).await.with_clock(clock);
+        let session = session.with_clock(clock);
         let present = on_disk(dir.path(), "access_token");
         let before = issuer.world().grants("refresh_token");
         let other = fs::File::open(file(dir.path()).path().with_extension("lock")).unwrap();
