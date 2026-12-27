@@ -18,10 +18,10 @@ use url::Url;
 use super::clock::unix_now;
 use super::id_token::Asked;
 use super::session::{NotRevoked, Replaced, ENDING};
-use super::sign_in::{give_up, SignInError, SignedIn};
+use super::sign_in::{give_up, may_live_on, SignInError, SignedIn};
 use super::ClientConfig;
 use crate::discovery::{fetch, Document, Rule};
-use crate::http::{form, provider_url, send, TransportError, DEADLINE};
+use crate::http::{form, provider_url, send, DEADLINE};
 use crate::pkce::challenge;
 use crate::text::is_token_text;
 use crate::token::{self, refusal, TokenError, Tokens};
@@ -330,9 +330,7 @@ impl PendingDevice {
             // the code has expired it may only have forgotten it.
             Some("invalid_grant") if !self.expires_in().is_zero() => false,
             Some(_) => lost,
-            // This one never got there.
-            None if matches!(err, TokenError::Transport(TransportError::Connect(_))) => lost,
-            None => lost || err.is_transient(),
+            None => lost || err.lost_an_answer(),
         }
     }
 
@@ -402,12 +400,6 @@ fn ended(why: DeviceError, was_lost: bool, lost: bool) -> DeviceError {
     }
 }
 
-/// An answer was lost, and nothing has told since what was in it.
-fn may_live_on(end: &str) -> NotRevoked {
-    tracing::warn!("a sign-in may live on at the provider, as an answer was lost: {end}");
-    NotRevoked::Failed("the answer that may have held it was lost".into())
-}
-
 /// A provider can let a client have less with a code than with a browser, and
 /// say so when it is asked for the code or only when it is asked for the
 /// tokens: the other ways may still work.
@@ -465,6 +457,7 @@ impl Pace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::TransportError;
 
     const fn secs(seconds: u64) -> Duration {
         Duration::from_secs(seconds)

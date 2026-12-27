@@ -72,7 +72,9 @@ async fn nothing_it_logs_holds_a_token() {
         assert!(browser_sign_in(&issuer, &config).await.is_err());
     }
 
-    // And one that a lost answer may have held.
+    // And two that a lost answer may have held.
+    issuer.world().faults.push_back(Fault::Drop);
+    assert!(browser_sign_in(&issuer, &config).await.is_err());
     let pending = begin_device(&client(), &config).await.unwrap();
     issuer.world().requests.clear();
     let (ended, ()) = tokio::join!(pending.wait(), issuer.lose_every_answer());
@@ -84,10 +86,10 @@ async fn nothing_it_logs_holds_a_token() {
         .lines()
         .filter(|line| line.contains("stridelabs_login"))
         .collect();
-    assert_eq!(ours.len(), 7, "one for each accident: {ours:#?}");
+    assert_eq!(ours.len(), 8, "one for each accident: {ours:#?}");
     assert!(ours[3].contains("neither kept nor ended"), "{ours:#?}");
     assert!(ours[4].contains("the new sign-in was not revoked"));
-    assert!(ours[6].contains("may live on"));
+    assert!(ours[6..].iter().all(|line| line.contains("may live on")));
     assert!(ours[5].contains("nobody holds lives on"));
     assert!(ours[3..].iter().all(|line| line.contains("WARN")));
     assert!(

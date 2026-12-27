@@ -88,15 +88,15 @@ leaving for the other address at all.
 
 ```rust,no_run
 use stridelabs_login::cli::{
-    begin_device, sign_in, Account, ClientConfig, Credential, ListenerOptions,
+    begin_device, ctrl_c, listen_for_ctrl_c, sign_in_or_stop, Account, ClientConfig, Credential,
+    ListenerOptions,
     LocalNames, LoginFile, NotKept, NotRevoked, Pages, Place, Replaced, Session, SignInError,
     SignedIn, SystemOpener, Way, Wishes,
 };
 # use stridelabs_login::Secret;
 # async fn confirmed(_: &Account) -> bool { true }
-# fn whoami(_: &Secret) -> Result<String, String> { Ok("Ada".into()) }
+# async fn whoami(_: &Secret) -> Result<String, String> { Ok("Ada".into()) }
 # fn send(_: &Secret) -> u16 { 200 }
-# async fn ctrl_c() { if tokio::signal::ctrl_c().await.is_err() { std::future::pending().await } }
 # async fn paste(_: &reqwest::Client, _: &ClientConfig)
 # -> Result<SignedIn, SignInError> { Err(SignInError::NoRefreshToken) }
 
@@ -110,10 +110,12 @@ let session = Session::new(http.clone(), LoginFile::new(dir, server));
 
 let lives_on = |why: Option<&NotRevoked>| {
     if let Some(why) = why {
-        eprintln!("A sign-in was not ended at the provider: {why}");
+        eprintln!("A sign-in may live on at the provider: {why}");
     }
 };
 
+// Before anything is shown that Ctrl-C is to stop.
+listen_for_ctrl_c("note: finishing first; Ctrl-C again ends this at once", 130)?;
 // `app login`: the way that suits, and the next one where it won't do
 let place = Place::look();
 let mut way = Way::choose(&wishes, &place)?;
@@ -126,7 +128,7 @@ let signed_in = loop {
         Way::Browser => {
             let opener = SystemOpener::telling(|url| eprintln!("Sign in here:\n\n  {url}\n"));
             let options = ListenerOptions::new(Pages::new("App"));
-            match sign_in(&http, &config, &opener, &options).await {
+            match sign_in_or_stop(&http, &config, &opener, &options, ctrl_c()).await {
                 Ok(done) => break done,
                 Err(why) => why.instead().ok_or(failed(why))?,
             }
@@ -150,14 +152,17 @@ let signed_in = loop {
     };
 };
 // Is it the right account, and does the app's own server take it?
-let yes = wishes.yes
-    || tokio::select! {
-        yes = confirmed(&signed_in.account) => yes, // asked on a thread of its own
-        () = ctrl_c() => false,
-    };
-let agreed = match yes {
-    true => whoami(signed_in.access_token()),
-    false => Err("the sign-in was not kept".into()),
+let not_kept = || Err("the sign-in was not kept".to_string());
+let agreed = tokio::select! {
+    biased;
+    () = ctrl_c() => not_kept(),
+    // What blocks in here runs on a thread of its own.
+    agreed = async {
+        match wishes.yes || confirmed(&signed_in.account).await {
+            true => whoami(signed_in.access_token()).await,
+            false => not_kept(),
+        }
+    } => agreed,
 };
 match session.settle(signed_in, |_| Replaced::Revoke, agreed).await {
     Ok(kept) => {
@@ -229,15 +234,29 @@ if let Some(out) = session.sign_out().await? {
   never holds it, so say beforehand what becomes of it: `with_ending`, with the
   answer that `ending` gives for this provider. `SignInError::not_revoked` tells
   why it lives on, if it does. Without `with_ending` it always does.
-- **Ctrl-C while a code is waited for** goes through `wait_or_stop`: it takes any
-  future, and only listening for the signal is the app's. An answer that was lost
-  can have held a sign-in, which would live on with nobody told; so the provider is
-  asked once more, and what comes is ended, if `with_ending` says so.
-  `DeviceError::not_revoked` tells what may be left. Nothing is asked when no answer
-  is missing. Two things about `tokio::signal::ctrl_c`: once it has been listened to,
-  Ctrl-C no longer ends the program by itself, so listen at the question after it
-  too, and take it there for a "no", as above; and if it returns an error, wait for
-  ever instead of stopping.
+- **A lost answer to the browser's code** may have held a sign-in. If `with_ending`
+  says `Revoke`, the provider is asked once more with the same code: one like slauth
+  ends the sign-in of a code used twice, and tokens that come are given up. It ends in
+  `SignInError::AnswerLost`, whose `not_revoked` tells what may be left. Ten minutes
+  after the sign-in began, a refused code no longer settles it: it may have run out,
+  and nothing was ended by the refusal.
+- **Ctrl-C** must not end the program just as a sign-in begins at the provider.
+  `listen_for_ctrl_c(note, exit_code)`, called before the code or the address is
+  shown, listens for the whole program from then on, and `ctrl_c()` is ready once the
+  key was pressed, also if that was before anybody asked.
+  - Pass it to `sign_in_or_stop` and `wait_or_stop`. A question on its way is heard
+    out, and what comes is ended if `with_ending` says so. `not_revoked` tells what
+    may be left. `PendingSignIn::exchange` runs to its end: ask for a Ctrl-C after it.
+  - Ask at every later step too, as the key no longer ends the program by itself: at a
+    prompt, at the question whose account it is, while the app's server is asked. It
+    is a "no" there, and `settle` then gives the sign-in up. A question that blocks
+    goes on a thread of its own.
+  - From a second after the first press, another one ends the program with
+    `exit_code`, 130 say. `note` tells the person so. If a stalled stdout holds that
+    up, SIGKILL ends it.
+  - A program that was started with the key ignored, as a script does with what it runs
+    in the background (`&`), stays deaf to it. `tokio::signal::ctrl_c` would undo
+    that: don't listen with it beside this.
 - **What helps against an error** is `helps()`: signing in, waiting, telling
   whoever runs the app, or none of these. The exit code and the words are the
   app's.

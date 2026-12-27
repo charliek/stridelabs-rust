@@ -48,6 +48,35 @@ turns the algorithm on.
 later; jsonwebtoken already brought it, so no crate joins the graph.
 `client-assertion` still gates `AssertionSigner`.
 
+### stridelabs-login: no sign-in left behind by the browser's code
+
+Additive (feature `cli`), for signing in with a browser here and by pasting.
+
+- **A lost answer to the code is not lost without a word.** It may have held the
+  tokens. The provider is asked once more with the same code, if
+  `ClientConfig::with_ending` says `Revoke`: one like slauth then ends what the code
+  was used for, and tokens that come are given up. Without `Revoke` nothing is asked.
+- `SignInError::AnswerLost`: that answer was lost, and the code is of no more use.
+  `helps()` says `SigningIn`. It was `Exchange`, with `Waiting`, and `not_revoked`
+  said that nothing was left. It now tells what may live on at the provider, and a
+  warning is logged then.
+- **`sign_in_or_stop`** is `sign_in` until `stop` is ready, when the person presses
+  Ctrl-C, say. Once the browser is back, the exchange is finished and the sign-in
+  given up. `SignInError::Stopped` tells what is left of it.
+- **`listen_for_ctrl_c` and `ctrl_c`**: one listener for the whole program, which both
+  apps had written nearly alike. It keeps a press that comes between two steps, ends
+  the program when the key is pressed again a second or more later, and leaves a key
+  alone that a script had set to be ignored. New dependency of `cli`: `ctrlc` (and
+  `nix`; on macOS `dispatch2`).
+- An answer of 429 no longer counts as a lost one, for a short code neither: the
+  provider turned the question away.
+
+**What each app changes.** Nothing to compile. An app that prints
+`SignInError::not_revoked` and follows `helps()` says the right thing about a lost
+answer, with another exit code than before if it has one for signing in again.
+`sign_in_or_stop` in place of `sign_in`, if it listens for Ctrl-C; and
+`listen_for_ctrl_c` in place of its own listener.
+
 ### stridelabs-login: a wait for a code can be stopped
 
 Additive (feature `cli`).

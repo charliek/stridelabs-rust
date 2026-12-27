@@ -218,6 +218,10 @@ subtle = "2"
 # and whose process this is, without the `unsafe` that `libc` would need. The
 # version tempfile already locks. Each member names the APIs it uses.
 rustix = { version = "1", default-features = false, features = ["std"] }
+# stridelabs-login's Ctrl-C: the one small crate that leaves a signal alone that
+# was set to be ignored, which can't be asked for without `unsafe` (tokio undoes
+# it). Without `termination`, which would take SIGTERM and SIGHUP too.
+ctrlc = { version = "3.5", default-features = false }
 
 # Test-only
 wiremock = "0.6"

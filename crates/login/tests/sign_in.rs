@@ -5,15 +5,18 @@
 mod cli;
 mod common;
 
-use cli::{browser_sign_in, config, signed_in};
+use cli::{browser_sign_in, config, follows, signed_in};
 use common::{client, Fault, Issuer, RESOURCE};
 use serde_json::json;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::Arc;
 use std::time::Duration;
 use stridelabs_login::cli::{
-    begin_device, begin_pasted, sign_in, CallbackError, ClientConfig, DeviceError, ListenerOptions,
-    NotRevoked, Pages, Replaced, SignInError, Way,
+    begin_device, begin_pasted, sign_in, sign_in_or_stop, CallbackError, ClientConfig, DeviceError,
+    ListenerOptions, NotRevoked, Pages, Replaced, SignInError, Way,
 };
 use stridelabs_login::{DiscoveryError, TokenError, TransportError};
+use tokio::sync::Notify;
 
 fn state_in(authorize_url: &str) -> String {
     let url = url::Url::parse(authorize_url).unwrap();
@@ -439,26 +442,235 @@ async fn a_refusal_does_not_wait_for_a_provider_that_is_down() {
     assert_eq!(refused.unwrap_err().not_revoked(), Some(&late));
 }
 
+/// The answer to the code can have held a sign-in, and nobody holds that.
+#[tokio::test]
+async fn a_lost_answer_to_the_code_is_asked_for_again() {
+    let away = || Fault::Answer(503, json!({}));
+    let no = Fault::Answer(400, json!({ "error": "invalid_client" }));
+    let busy = Fault::Answer(429, json!({}));
+    let lost = Some(NotRevoked::Failed(
+        "the answer that may have held it was lost".into(),
+    ));
+    let mut cases = tokio::task::JoinSet::new();
+    for way in [Way::Browser, Way::Paste] {
+        // What became of it, and how many sign-ins are left at the provider.
+        for (faults, ends_in, living) in [
+            (vec![Fault::Drop], None, 0),
+            (vec![Fault::Truncate], None, 0),
+            // Nothing tells, the second time either.
+            (vec![Fault::Drop, away()], lost.clone(), 1),
+            (vec![Fault::Drop, no.clone()], lost.clone(), 1),
+            (vec![Fault::Drop, busy.clone()], lost.clone(), 1),
+            // Two sign-ins can't come of one code.
+            (vec![away(), Fault::Drop], lost.clone(), 1),
+        ] {
+            cases.spawn(async move {
+                let case = format!("{way:?} {faults:?}");
+                let issuer = Issuer::start().await;
+                issuer.world().faults.extend(faults);
+                let config = config(&issuer).with_ending(Replaced::Revoke);
+                let why = refused(way, &issuer, &config).await;
+                let is_it = matches!(why, SignInError::AnswerLost { .. });
+                assert!(is_it, "{case}: {why:?}");
+                assert_eq!(why.not_revoked().cloned(), ends_in, "{case}");
+                let world = issuer.world();
+                assert_eq!((world.count("/token"), world.living()), (2, living));
+            });
+        }
+        // A code used twice ends something: not unless the app said so.
+        for ending in [Some(Replaced::Leave), None] {
+            let lost = lost.clone();
+            cases.spawn(async move {
+                let issuer = Issuer::start().await;
+                issuer.world().faults.push_back(Fault::Drop);
+                let mut config = config(&issuer);
+                if let Some(ending) = ending {
+                    config = config.with_ending(ending);
+                }
+                let why = refused(way, &issuer, &config).await;
+                assert!(matches!(why, SignInError::AnswerLost { .. }));
+                assert_eq!(why.not_revoked().cloned(), lost, "{ending:?}");
+                let world = issuer.world();
+                assert_eq!((world.count("/token"), world.living()), (1, 1));
+            });
+        }
+    }
+    assert_eq!(cases.len(), 16);
+    while let Some(case) = cases.join_next().await {
+        case.unwrap();
+    }
+
+    // A code can have run out by the second time. It is refused in the same
+    // words then, and that ends nothing.
+    for (minutes, ends_in) in [(9, None), (10, lost)] {
+        let issuer = Issuer::start().await;
+        let config = config(&issuer).with_ending(Replaced::Revoke);
+        issuer.world().faults.push_back(Fault::Drop);
+        let pending = begin_pasted(&client(), &config).await.unwrap();
+        let back = issuer.browse(pending.authorize_url().expose()).await;
+        let code = pending.read_address(back.as_str()).unwrap();
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(minutes * 60)).await;
+        tokio::time::resume();
+        let why = pending.exchange(code).await.unwrap_err();
+        assert!(matches!(why, SignInError::AnswerLost { .. }), "{why:?}");
+        assert_eq!(why.not_revoked().cloned(), ends_in, "{minutes}");
+    }
+
+    // The first question was not acted on, and the second brings tokens. The
+    // provider may still be at work on the first: they are not for the app.
+    for (document, ends_in, living) in [
+        (json!({}), None, 0),
+        (
+            json!({ "revocation_endpoint": null }),
+            Some(NotRevoked::NoEndpoint),
+            1,
+        ),
+    ] {
+        let issuer = Issuer::start().await;
+        issuer.world().document = document;
+        issuer.world().faults.push_back(away());
+        let config = config(&issuer).with_ending(Replaced::Revoke);
+        let why = refused(Way::Paste, &issuer, &config).await;
+        assert!(matches!(why, SignInError::AnswerLost { .. }), "{why:?}");
+        assert_eq!(why.not_revoked().cloned(), ends_in);
+        let world = issuer.world();
+        assert_eq!((world.count("/token"), world.living()), (2, living));
+    }
+
+    // One that hangs has 8 seconds, by a clock that is paused once it has been
+    // asked again.
+    let issuer = Issuer::start().await;
+    let hang = Fault::Hold(Duration::from_secs(3600));
+    issuer.world().faults.extend([away(), hang]);
+    let ending = config(&issuer).with_ending(Replaced::Revoke);
+    let (why, waited) = tokio::join!(refused(Way::Paste, &issuer, &ending), async {
+        let asked_again = async {
+            while issuer.world().count("/token") < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let asked_again = tokio::time::timeout(Duration::from_secs(30), asked_again).await;
+        asked_again.expect("nobody asked again");
+        tokio::time::pause();
+        tokio::time::Instant::now()
+    });
+    assert!(matches!(why, SignInError::AnswerLost { .. }), "{why:?}");
+    assert!(why.not_revoked().is_some());
+    let waited = waited.elapsed();
+    assert!(waited < Duration::from_secs(8), "{waited:?}");
+}
+
+/// Ctrl-C while the browser is away ends nothing, as nothing has begun; once it
+/// is back, what the exchange brings is ended.
+#[tokio::test]
+async fn a_browser_sign_in_can_be_stopped() {
+    let options = ListenerOptions::new(Pages::new("Test App"));
+    // Nobody signs in there.
+    let issuer = Issuer::start().await;
+    let revoking = config(&issuer).with_ending(Replaced::Revoke);
+    let is_open = Arc::new(Notify::new());
+    let opened = is_open.clone();
+    let opener = move |_: &str| {
+        opened.notify_one();
+        Ok(())
+    };
+    let stop = is_open.notified();
+    let stopped = sign_in_or_stop(&client(), &revoking, &opener, &options, stop).await;
+    let why = stopped.unwrap_err();
+    assert!(matches!(why, SignInError::Stopped { .. }), "{why:?}");
+    assert_eq!(why.not_revoked(), None);
+    assert_eq!(issuer.world().count("/token"), 0);
+
+    for (ending, left, living) in [
+        (Some(Replaced::Revoke), None, 0),
+        (Some(Replaced::Leave), Some(NotRevoked::Left), 1),
+        (None, Some(NotRevoked::Left), 1),
+    ] {
+        let issuer = Issuer::start().await;
+        let mut config = config(&issuer);
+        if let Some(ending) = ending {
+            config = config.with_ending(ending);
+        }
+        // The answer can come only once the stop has.
+        let (gate, stop) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        issuer.world().faults.push_back(Fault::Gate(gate.clone()));
+        let (began, pressed) = (issuer.clone(), stop.clone());
+        tokio::spawn(async move {
+            while began.world().living() == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            pressed.notify_one();
+            gate.notify_one();
+        });
+        let (http, opener) = (client(), follows(&issuer));
+        let stopped = sign_in_or_stop(&http, &config, &opener, &options, stop.notified()).await;
+        let why = stopped.unwrap_err();
+        assert!(matches!(why, SignInError::Stopped { .. }), "{why:?}");
+        assert_eq!(why.not_revoked().cloned(), left, "{ending:?}");
+        assert_eq!(issuer.world().living(), living, "{ending:?}");
+    }
+
+    // An exchange that brings none says why, whatever was pressed meanwhile.
+    let issuer = Issuer::start().await;
+    issuer.world().faults.push_back(Fault::Drop);
+    let config = config(&issuer).with_ending(Replaced::Revoke);
+    let stop = Arc::new(Notify::new());
+    let (pressed, opener) = (stop.clone(), follows(&issuer));
+    let begun = issuer.clone();
+    tokio::spawn(async move {
+        while begun.world().count("/token") == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        pressed.notify_one();
+    });
+    let stopped = sign_in_or_stop(&client(), &config, &opener, &options, stop.notified()).await;
+    let why = stopped.unwrap_err();
+    assert!(matches!(why, SignInError::AnswerLost { .. }), "{why:?}");
+    assert_eq!((why.not_revoked(), issuer.world().living()), (None, 0));
+}
+
+/// Where nothing can have been begun, nothing more is asked, and there is
+/// nothing to tell.
 #[tokio::test]
 async fn an_exchange_that_fails_says_so_and_happens_once() {
     let elsewhere = Issuer::start().await;
     let away = format!("{}/token", elsewhere.url);
     for fault in [
         Fault::Answer(400, json!({ "error": "invalid_client" })),
-        Fault::Answer(503, json!({})),
-        Fault::Truncate,
+        Fault::Answer(400, json!({ "error": "invalid_grant" })),
+        Fault::Answer(429, json!({})),
         Fault::Redirect(away),
     ] {
         let issuer = Issuer::start().await;
         issuer.world().faults.push_back(fault.clone());
-        match browser_sign_in(&issuer, &config(&issuer)).await {
-            Err(SignInError::Exchange(_)) => {}
+        let config = config(&issuer).with_ending(Replaced::Revoke);
+        match browser_sign_in(&issuer, &config).await {
+            Err(why @ SignInError::Exchange(_)) => assert_eq!(why.not_revoked(), None),
             other => panic!("{fault:?}: {other:?}"),
         }
         assert_eq!(issuer.world().count("/token"), 1);
         // The code did not follow the redirect.
         assert_eq!(elsewhere.world().count("/token"), 0);
     }
+    // Nor where nobody was there to ask.
+    let issuer = Issuer::start().await;
+    let ending = config(&issuer).with_ending(Replaced::Revoke);
+    // From then on by a proxy that isn't there, and on no connection from before.
+    let away = Arc::new(AtomicBool::new(false));
+    let is_away = away.clone();
+    let proxy = move |_: &url::Url| is_away.load(SeqCst).then_some("http://127.0.0.1:1");
+    let http = reqwest::Client::builder().proxy(reqwest::Proxy::custom(proxy));
+    let http = http.pool_max_idle_per_host(0).build().unwrap();
+    let pending = begin_pasted(&http, &ending).await.unwrap();
+    let back = issuer.browse(pending.authorize_url().expose()).await;
+    let code = pending.read_address(back.as_str()).unwrap();
+    away.store(true, SeqCst);
+    let why = pending.exchange(code).await.unwrap_err();
+    assert!(matches!(why, SignInError::Exchange(_)), "{why:?}");
+    assert_eq!(issuer.world().count("/token"), 0);
+    assert_eq!(why.not_revoked(), None);
+
     let issuer = Issuer::start().await;
     issuer.world().tokens = json!({ "refresh_token": null });
     let none = browser_sign_in(&issuer, &config(&issuer)).await;

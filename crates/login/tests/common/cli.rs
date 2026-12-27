@@ -27,17 +27,23 @@ pub async fn browser_sign_in(
     issuer: &Issuer,
     config: &ClientConfig,
 ) -> Result<SignedIn, SignInError> {
+    let options = ListenerOptions::new(Pages::new("Test App")).with_timeout(TIMEOUT);
+    sign_in(&client(), config, &follows(issuer), &options).await
+}
+
+/// That browser.
+pub fn follows(issuer: &Issuer) -> impl Fn(&str) -> io::Result<()> + Send + Sync {
     let browser = issuer.clone();
-    let opener = move |url: &str| -> io::Result<()> {
+    move |url: &str| {
         let (browser, url) = (browser.clone(), url.to_owned());
         tokio::spawn(async move {
             let back = browser.browse(&url).await;
-            client().get(back).send().await.unwrap();
+            let page = client().get(back).send().await;
+            // The address has the code in it.
+            page.map_err(reqwest::Error::without_url).unwrap();
         });
         Ok(())
-    };
-    let options = ListenerOptions::new(Pages::new("Test App")).with_timeout(TIMEOUT);
-    sign_in(&client(), config, &opener, &options).await
+    }
 }
 
 const TIMEOUT: Duration = Duration::from_secs(20);

@@ -61,6 +61,17 @@ impl TokenError {
             Self::Transport(_) | Self::Malformed(_) | Self::Server { .. } => true,
         }
     }
+
+    /// Whether this may stand in the place of an answer with tokens in it: the
+    /// provider can have begun a sign-in then, and nobody holds it. Not where
+    /// the question never got there, or was turned away unread (RFC 6585, 4).
+    #[cfg(feature = "cli")]
+    pub(crate) fn lost_an_answer(&self) -> bool {
+        match self {
+            Self::Transport(TransportError::Connect(_)) | Self::Server { status: 429 } => false,
+            _ => self.is_transient(),
+        }
+    }
 }
 
 #[derive(Deserialize)]
