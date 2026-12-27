@@ -56,12 +56,17 @@ async fn a_code_typed_elsewhere_signs_in() {
 #[tokio::test]
 async fn how_it_ends_without_a_sign_in() {
     type Is = fn(&DeviceError) -> bool;
-    let cases: [(&str, Is); 4] = [
+    let cases: [(&str, Is); 6] = [
         ("access_denied", |e| matches!(e, DeviceError::Denied { .. })),
         ("expired_token", |e| matches!(e, DeviceError::Expired)),
         ("invalid_grant", |e| matches!(e, DeviceError::Refused(_))),
+        ("invalid_target", |e| matches!(e, DeviceError::Refused(_))),
+        // Said late, and the other ways may still do.
         ("unauthorized_client", |e| {
-            matches!(e, DeviceError::Refused(_))
+            matches!(e, DeviceError::ClientNotAllowed)
+        }),
+        ("invalid_scope", |e| {
+            matches!(e, DeviceError::ClientNotAllowed)
         }),
     ];
     for (error, is_it) in cases {

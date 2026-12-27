@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use url::{Host, Url};
 
+use super::Replaced;
 use crate::config::{self, ConfigError};
 use crate::text::prose;
 
@@ -45,6 +46,7 @@ pub struct ClientConfig {
     resource: Option<String>,
     max_age: Option<Duration>,
     redirect_port: u16,
+    ending: Option<Replaced>,
 }
 
 impl ClientConfig {
@@ -69,6 +71,7 @@ impl ClientConfig {
             resource: None,
             max_age: None,
             redirect_port: 0,
+            ending: None,
         })
     }
 
@@ -133,6 +136,18 @@ impl ClientConfig {
         self
     }
 
+    /// What becomes of a sign-in that the crate refuses, as when its ID token
+    /// is another client's: the provider has begun it by then, and the app
+    /// never holds it, so it can't be asked afterwards. The same answer as
+    /// [`Session::settle`](crate::cli::Session::settle)'s `ending` gives for
+    /// this provider. Until this says [`Replaced::Revoke`], it is left to run
+    /// out, and unless this says [`Replaced::Leave`], a warning is logged.
+    #[must_use]
+    pub fn with_ending(mut self, ending: Replaced) -> Self {
+        self.ending = Some(ending);
+        self
+    }
+
     pub fn issuer(&self) -> &str {
         &self.issuer
     }
@@ -151,6 +166,10 @@ impl ClientConfig {
 
     pub fn max_age(&self) -> Option<Duration> {
         self.max_age
+    }
+
+    pub(crate) fn ending(&self) -> Option<Replaced> {
+        self.ending
     }
 
     /// 0 for any free one.

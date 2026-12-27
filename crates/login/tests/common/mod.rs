@@ -148,6 +148,19 @@ pub struct Issuer {
 }
 
 impl Issuer {
+    /// Pause the clock once `path` has been asked for, and not before: a paused
+    /// clock runs on to the next timer while the network is waited for.
+    pub async fn pause_at(&self, path: &str) {
+        let asked = async {
+            while self.world().count(path) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let asked = tokio::time::timeout(Duration::from_secs(30), asked).await;
+        asked.unwrap_or_else(|_| panic!("nobody asked for {path}"));
+        tokio::time::pause();
+    }
+
     pub async fn start() -> Issuer {
         Issuer::start_at("").await
     }

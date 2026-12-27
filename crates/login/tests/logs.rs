@@ -8,7 +8,7 @@ mod common;
 
 use std::sync::{Arc, Mutex};
 
-use cli::{signed_in, stored};
+use cli::{browser_sign_in, signed_in, stored};
 use common::{Fault, Issuer};
 use serde_json::json;
 use stridelabs_login::cli::Replaced;
@@ -62,14 +62,25 @@ async fn nothing_it_logs_holds_a_token() {
     let next = signed_in(&issuer).await;
     assert!(nowhere.adopt(next, Replaced::Leave).await.is_err());
 
+    // Refused before the app held them: nobody said what becomes of the first,
+    // the second was to be left, and the last is ended.
+    issuer.world().claims = json!({ "nonce": "other" });
+    let config = cli::config(&issuer);
+    assert!(browser_sign_in(&issuer, &config).await.is_err());
+    for ending in [Replaced::Leave, Replaced::Revoke] {
+        let config = config.clone().with_ending(ending);
+        assert!(browser_sign_in(&issuer, &config).await.is_err());
+    }
+
     let lines = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
     let ours: Vec<&str> = lines
         .lines()
         .filter(|line| line.contains("stridelabs_login"))
         .collect();
-    assert_eq!(ours.len(), 5, "one for each accident: {ours:#?}");
+    assert_eq!(ours.len(), 6, "one for each accident: {ours:#?}");
     assert!(ours[3].contains("neither kept nor ended"), "{ours:#?}");
     assert!(ours[4].contains("the new sign-in was not revoked"));
+    assert!(ours[5].contains("a refused sign-in lives on"));
     assert!(ours[3..].iter().all(|line| line.contains("WARN")));
     assert!(
         ours.iter().all(|line| !line.contains("canary")),

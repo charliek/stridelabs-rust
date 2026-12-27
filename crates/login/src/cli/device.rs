@@ -132,18 +132,7 @@ pub async fn begin_device(
     let answer = send(request, &endpoint, DEADLINE).await;
     let answer = answer.map_err(|err| DeviceError::Refused(err.into()))?;
     if !answer.is_success() {
-        return Err(match refusal(&answer) {
-            // A provider can let a client have less with a code than with a
-            // browser: the other ways may still work.
-            err if matches!(
-                err.oauth_error(),
-                Some("unauthorized_client" | "invalid_scope")
-            ) =>
-            {
-                DeviceError::ClientNotAllowed
-            }
-            err => DeviceError::Refused(err),
-        });
+        return Err(refused(refusal(&answer)));
     }
     let prompt: Prompt = answer
         .json()
@@ -244,6 +233,16 @@ impl PendingDevice {
     }
 }
 
+/// A provider can let a client have less with a code than with a browser, and
+/// say so when it is asked for the code or only when it is asked for the
+/// tokens: the other ways may still work.
+fn refused(err: TokenError) -> DeviceError {
+    match err.oauth_error() {
+        Some("unauthorized_client" | "invalid_scope") => DeviceError::ClientNotAllowed,
+        _ => DeviceError::Refused(err),
+    }
+}
+
 /// How often the provider is asked (RFC 8628, 3.5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Pace {
@@ -269,7 +268,7 @@ impl Pace {
                 now: self.now.max((self.now * 2).min(BACK_OFF)),
                 ..self
             }),
-            _ => Err(DeviceError::Refused(err)),
+            _ => Err(refused(err)),
         }
     }
 

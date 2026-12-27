@@ -48,6 +48,42 @@ turns the algorithm on.
 later; jsonwebtoken already brought it, so no crate joins the graph.
 `client-assertion` still gates `AssertionSigner`.
 
+### stridelabs-login: what its apps found before the first tag
+
+For apps that pin a commit since the crate was merged (feature `cli`). The login
+file is as it was.
+
+**What breaks:** `SignInError::IdToken(why)` is `IdToken { why, not_revoked }`.
+Match it as `IdToken { .. }`.
+
+Fixed:
+
+- **A sign-in that the crate refuses is not lost without a word.** The provider
+  has begun it by the time that its ID token is read. `ClientConfig::with_ending`
+  says what becomes of it, `SignInError::not_revoked` why it lives on. An app that
+  doesn't say leaves it to run out, and a warning is logged.
+- **A login that others could read is ended** when it is replaced or signed out.
+  It is still never used. One that others could write is not read at all, as
+  before, and the app is told that it was not ended.
+- A client that may not sign in with a code, and is told so only while it waits, is
+  `ClientNotAllowed` there too, so `instead()` names pasting.
+- A login file that its owner may not read is `StoreError::Unusable`: signing in
+  again replaces it.
+
+Added:
+
+- `SignInError::PasswordTooOld`, which was one of `IdToken`'s: `helps()` says
+  `SigningIn`. An ID token that doesn't tell the password's time stays `IdToken`.
+- `Tokens::first`: the first token, with no `Option` about it.
+
+**What each app changes.** To compile, neither falconer nor parcel anything.
+falconer's test of a password that is too old expects another sentence and exit code
+3. Then, in both: `with_ending` where the `ClientConfig` is made (falconer: `Revoke`;
+parcel: what its `ending` says of the issuer), a line to the person where
+`SignInError::not_revoked` is something, and `first()` where the first token is asked
+for. parcel: `PasswordTooOld` as exit code 3 where it lists its errors; and a client
+that keeps no connection, as falconer has it.
+
 ### stridelabs-login: the calls its two command lines share
 
 What falconer and parcel each wrote by hand (feature `cli`). The login file is

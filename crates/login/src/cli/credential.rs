@@ -64,26 +64,38 @@ pub struct Tokens<'a> {
 }
 
 impl Tokens<'_> {
-    /// A token, and after a 401 to it another one, once, if there can be one.
-    /// `None`: there is no other, so believe the 401.
+    /// The first token: there always is one, or an error. Asked again, the one
+    /// that was given last.
     ///
     /// With nobody signed in that is [`SessionError::NotSignedIn`]: an app with
     /// public pages may then send the request without a token.
     /// [`SessionError::Ended`] is another matter, for the person to know about.
-    pub async fn next(&mut self) -> Result<Option<Secret>, SessionError> {
-        if self.over {
-            return Ok(None);
+    pub async fn first(&mut self) -> Result<Secret, SessionError> {
+        if let Some(sent) = &self.sent {
+            return Ok(sent.clone());
         }
-        let token = match (self.source, &self.sent) {
-            (Source::Given(token), None) => token.clone(),
-            (Source::Given(_), Some(_)) => return Ok(None),
-            (Source::Stored(session), None) => session.access_token().await?,
-            (Source::Stored(session), Some(refused)) => {
-                // Whatever comes of it, there is no third.
-                self.over = true;
-                session.access_token_after_refusal(refused).await?
-            }
+        let token = match self.source {
+            Source::Given(token) => token.clone(),
+            Source::Stored(session) => session.access_token().await?,
         };
+        self.sent = Some(token.clone());
+        Ok(token)
+    }
+
+    /// The [`first`](Self::first) token, and after a 401 to it another one,
+    /// once, if there can be one. `None`: there is no other, so believe the
+    /// 401. It is never `None` at the start.
+    pub async fn next(&mut self) -> Result<Option<Secret>, SessionError> {
+        let Some(refused) = &self.sent else {
+            return self.first().await.map(Some);
+        };
+        let session = match self.source {
+            Source::Stored(session) if !self.over => session,
+            _ => return Ok(None),
+        };
+        // Whatever comes of it, there is no third.
+        self.over = true;
+        let token = session.access_token_after_refusal(refused).await?;
         self.sent = Some(token.clone());
         Ok(Some(token))
     }

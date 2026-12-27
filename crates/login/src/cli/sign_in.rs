@@ -9,9 +9,10 @@ use serde::Deserialize;
 use url::Url;
 
 use super::clock::unix_now;
-use super::id_token::{self, Account, Asked};
+use super::id_token::{self, Account, Asked, Doubt};
 use super::loopback::{free_port, redirect_uri, ListenerOptions, LoopbackListener};
 use super::opener::BrowserOpener;
+use super::session::{in_time, revoke, NotRevoked, Replaced};
 use super::ClientConfig;
 use crate::discovery::{fetch, DiscoveryError, Document, Rule};
 use crate::http::DEADLINE;
@@ -34,10 +35,40 @@ pub enum SignInError {
     Callback(#[from] CallbackError),
     #[error("the code could not be exchanged: {0}")]
     Exchange(TokenError),
-    #[error("the ID token was refused: {0}")]
-    IdToken(&'static str),
+    /// The provider signed somebody in, and its ID token can't be believed.
+    #[error("the ID token was refused: {why}")]
+    #[non_exhaustive]
+    IdToken {
+        why: &'static str,
+        /// Why the sign-in lives on at the provider, when it does. What was to
+        /// become of it is [`ClientConfig::with_ending`]'s.
+        not_revoked: Option<NotRevoked>,
+    },
+    /// The provider let an earlier sign-in of the browser through, one older
+    /// than [`ClientConfig::with_max_age`] allows. It should have asked for the
+    /// password itself: to sign in again may only help after signing out there.
+    #[error("the provider did not ask for the password, which was given too long ago")]
+    #[non_exhaustive]
+    PasswordTooOld {
+        /// As in [`IdToken`](Self::IdToken).
+        not_revoked: Option<NotRevoked>,
+    },
+    /// Nothing lives on after this but an access token, for its few minutes.
     #[error("the provider issued no refresh token, so the sign-in cannot be kept")]
     NoRefreshToken,
+}
+
+impl SignInError {
+    /// Why a sign-in that the provider had begun lives on there: the app says
+    /// so, as nobody holds it any more. `None` when none does.
+    pub fn not_revoked(&self) -> Option<&NotRevoked> {
+        match self {
+            Self::IdToken { not_revoked, .. } | Self::PasswordTooOld { not_revoked } => {
+                not_revoked.as_ref()
+            }
+            _ => None,
+        }
+    }
 }
 
 /// How the browser came back without a code.
@@ -118,13 +149,12 @@ pub struct PastedCode {
 
 /// A completed sign-in, not yet stored. All three ways to sign in end here:
 /// say whose [`Account`] it is, ask, then
-/// [`Session::adopt`](crate::cli::Session::adopt) or
-/// [`Session::discard`](crate::cli::Session::discard) it. One that is simply
+/// [`Session::settle`](crate::cli::Session::settle) it. One that is simply
 /// dropped, as by a `?` in between, lives on at the provider with nobody
 /// holding it, and a warning is logged. It can't be copied, so that it can't
 /// be kept and ended both.
 #[derive(Debug)]
-#[must_use = "a sign-in is kept with `Session::adopt` or ended with `Session::discard`"]
+#[must_use = "a sign-in is kept or given up with `Session::settle`"]
 pub struct SignedIn {
     pub account: Account,
     pub(crate) config: ClientConfig,
@@ -181,7 +211,9 @@ impl SignedIn {
     /// `test-access-token` and `test-refresh-token`, and its provider has no
     /// way to be told that it ends
     /// ([`NotRevoked::NoEndpoint`](crate::cli::NotRevoked::NoEndpoint)). It
-    /// asks nobody anything.
+    /// asks nobody anything. Give it an issuer that the app's `ending` knows,
+    /// or a test of [`Replaced::Leave`](crate::cli::Replaced::Leave) may pass
+    /// only because it doesn't.
     #[cfg(feature = "test-support")]
     pub fn for_test(config: ClientConfig, account: Account) -> Self {
         Self {
@@ -204,10 +236,18 @@ impl SignedIn {
         document: Document,
         asked: &Asked<'_>,
     ) -> Result<Self, SignInError> {
-        let id_token = tokens
-            .id_token
-            .ok_or(SignInError::IdToken("there is none"))?;
-        let account = id_token::account(&id_token, asked).map_err(SignInError::IdToken)?;
+        let id_token = tokens.id_token.ok_or(Doubt::Other("there is none"));
+        let account = match id_token.and_then(|token| id_token::account(&token, asked)) {
+            Ok(account) => account,
+            Err(doubt) => {
+                let refresh_token = tokens.refresh_token.as_ref();
+                let not_revoked = refuse(http, &document, asked.config, refresh_token).await;
+                return Err(match doubt {
+                    Doubt::OldPassword => SignInError::PasswordTooOld { not_revoked },
+                    Doubt::Other(why) => SignInError::IdToken { why, not_revoked },
+                });
+            }
+        };
         let mut signed_in = Self {
             account,
             config: asked.config.clone(),
@@ -246,6 +286,27 @@ impl SignedIn {
             Err(failed) => tracing::debug!("the account has no name: {}", failed.why),
         }
     }
+}
+
+/// Give up a sign-in that no [`SignedIn`] is made of; or why it lives on.
+async fn refuse(
+    http: &reqwest::Client,
+    document: &Document,
+    config: &ClientConfig,
+    refresh_token: Option<&Secret>,
+) -> Option<NotRevoked> {
+    // Without one it was over with the access token anyway.
+    let refresh_token = refresh_token?;
+    let not_revoked = match config.ending() {
+        Some(Replaced::Revoke) => {
+            let ended = revoke(http, document, config.client_id(), refresh_token);
+            in_time(ended).await.err()?
+        }
+        Some(Replaced::Leave) => return Some(NotRevoked::Left),
+        None => NotRevoked::Left,
+    };
+    tracing::warn!("a refused sign-in lives on at the provider: {not_revoked}");
+    Some(not_revoked)
 }
 
 /// Check discovery and make the address to open, for a redirect to
