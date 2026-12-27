@@ -34,7 +34,6 @@ pub(crate) struct Answer {
     pub status: u16,
     /// It has a `WWW-Authenticate` header, as a refusal of an access token does
     /// (RFC 6750, 3).
-    #[cfg(feature = "web")]
     pub challenges: bool,
     /// `None` when it is larger than [`BODY_LIMIT`].
     pub body: Option<Vec<u8>>,
@@ -91,7 +90,6 @@ pub(crate) async fn send(
     }
     let mut answer = Answer {
         status: response.status().as_u16(),
-        #[cfg(feature = "web")]
         challenges: response
             .headers()
             .contains_key(reqwest::header::WWW_AUTHENTICATE),
@@ -123,8 +121,14 @@ pub(crate) fn form(request: RequestBuilder, pairs: &[(&str, &str)]) -> RequestBu
         .body(reqwest::Body::wrap(body))
 }
 
+/// With the port, when the address names one: two providers on one machine
+/// differ in nothing else.
 fn host(url: &Url) -> String {
-    url.host_str().unwrap_or("the provider").to_string()
+    let host = url.host_str().unwrap_or("the provider");
+    match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_string(),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,6 +161,13 @@ fn is_this_machine(url: &Url) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_host_is_named_with_its_port() {
+        let named = |url: &str| host(&Url::parse(url).unwrap());
+        assert_eq!(named("http://localhost:8100/token"), "localhost:8100");
+        assert_eq!(named("https://auth.example/token"), "auth.example");
+    }
 
     #[test]
     fn plain_http_is_for_this_machine_only() {

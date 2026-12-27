@@ -139,17 +139,30 @@ if let Some(out) = session.sign_out().await? {
   (`invalid_client`, `unauthorized_client`) from the rest.
 - **Say whose account it is and ask, before `adopt`.** The browser may have
   been signed in as somebody else. `SignedIn::access_token` is there to ask
-  the app's own server first whether it takes this person.
+  the app's own server first whether it takes this person. Until `adopt` or
+  `discard`, let no `?` drop it: it would live on at the provider with nobody
+  holding it, and only a warning in the log.
 - **`Replaced::Revoke`** ends the login that a new one replaces; right for
   slauth. At a provider where revoking one refresh token ends the browser's
-  whole session, as Keycloak does, use `Leave`.
+  whole session, as Keycloak does, use `Leave`. `adopt_with` is told which by
+  the login that is really replaced, and gives back whose it was and whether it
+  lives on at the provider; `adopt` only logs that, and nothing about an old one
+  that was to be left. The same choice is made for a new sign-in that couldn't be
+  stored: with `Leave` it isn't ended.
 - **`SystemOpener` opens no browser unless stdin and stderr are terminals**, so
   a script or an agent never does. `local_browser` helps an app choose between
-  the three ways.
+  the three ways. A browser that doesn't start is `SignInError::Opener`, so the
+  app can go on to a code; one that starts and shows nothing can't be noticed,
+  so print the address too.
+- **A code may be refused where a browser is not** (`NotOffered`, and
+  `ClientNotAllowed`, which also stands for a scope that the client may not ask
+  for with a code). Go on to `begin_pasted`, if somebody is there to paste.
 - **The app must check that a resource is its server's.** If a server tells the
   command line which issuer, client or resource to use, compare the resource
   with that server's own address before signing in: otherwise a hostile server
-  asks for, and gets, a token for another one.
+  asks for, and gets, a token for another one. If it names no resource, don't
+  leave it out: name one at the address the person typed, or refuse. The
+  provider may otherwise choose for itself what the token is good for.
 - **On a current-thread runtime, let a call that has begun come back** before
   the program ends: the refresh runs on a task that ends with the runtime.
 
@@ -254,8 +267,10 @@ that it names somebody.
   the provider's word only when `email_verified` is true; `subject` with the
   issuer is what tells people apart.
 - **What to tell the person.** `WebError::is_transient`: the provider is away,
-  try later. `NotThisSignIn` and `Expired`: start again. `Denied`: they said no.
-  Any other: it failed, and the log says why.
+  try later (a discovery document that could not be had is asked for again
+  after 5 seconds, not at every request).
+  `NotThisSignIn` and `Expired`: start again. `Denied`: they said no, or have no
+  access to the app. Any other: it failed, and the log says why.
 - **A cookie holds 4096 bytes**, its name and attributes too, and
   `Cookie::set` refuses more. `local_path` lets through up to 2048 bytes, which
   can grow past that once written as JSON and base64, a path full of quotes
@@ -284,4 +299,5 @@ that it names somebody.
 
 The tests run an in-process issuer on a loopback port and need nothing else;
 the ones about many processes start real ones. `tests/live_issuer.rs` is
-ignored by default and needs a slauth of your own (its header says how).
+ignored by default and needs a slauth of your own, or slauth's reference server
+(its header says how).

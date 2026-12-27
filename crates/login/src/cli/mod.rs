@@ -31,7 +31,9 @@ pub use id_token::Account;
 pub use loopback::ListenerOptions;
 pub use opener::{local_browser, BrowserOpener, SystemOpener};
 pub use pages::Pages;
-pub use session::{LoginDetails, NotRevoked, Replaced, Session, SessionError, SignedOut};
+pub use session::{
+    Adopted, LoginDetails, NotAdopted, NotRevoked, Replaced, Session, SessionError, SignedOut,
+};
 pub use sign_in::{
     begin_pasted, sign_in, CallbackError, PastedCode, PendingSignIn, SignInError, SignedIn,
 };

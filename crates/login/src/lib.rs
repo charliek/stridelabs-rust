@@ -25,6 +25,8 @@ mod secret;
 mod text;
 #[cfg(feature = "_flow")]
 mod token;
+#[cfg(feature = "_flow")]
+mod userinfo;
 
 #[cfg(feature = "cli")]
 pub mod cli;

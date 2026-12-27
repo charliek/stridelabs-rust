@@ -136,7 +136,6 @@ mod tests {
     fn answer(status: u16, body: &str) -> Answer {
         Answer {
             status,
-            #[cfg(feature = "web")]
             challenges: false,
             body: Some(body.into()),
         }

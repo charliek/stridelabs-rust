@@ -35,12 +35,19 @@ impl Account {
         if !subject.chars().all(|c| shows(&c)) {
             return Err("its subject is no account's id");
         }
-        let clean = |text: Option<String>| text.map(|t| prose(&t)).filter(|t| !t.is_empty());
-        Ok(Self {
+        let mut account = Self {
             subject,
-            email: clean(self.email),
-            name: clean(self.name),
-        })
+            email: None,
+            name: None,
+        };
+        account.describe(self.email, self.name);
+        Ok(account)
+    }
+
+    /// Take a provider's words for the person, cleaned for a terminal.
+    pub(super) fn describe(&mut self, email: Option<String>, name: Option<String>) {
+        let clean = |text: Option<String>| text.map(|t| prose(&t)).filter(|t| !t.is_empty());
+        (self.email, self.name) = (clean(email), clean(name));
     }
 }
 

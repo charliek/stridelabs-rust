@@ -50,13 +50,27 @@ async fn nothing_it_logs_holds_a_token() {
     let ended = Fault::Answer(400, json!({ "error": "invalid_grant" }));
     issuer.world().faults.push_back(ended);
     assert!(session.access_token_after_refusal(&refused).await.is_err());
+    // One that a `?` drops, and two that somebody decided about.
+    drop(signed_in(&issuer).await);
+    signed_in(&issuer).await.leave();
+    let unwanted = signed_in(&issuer).await;
+    session.discard(unwanted).await.unwrap();
+    // One that can't be stored, where ending it could end others.
+    let no_dir = dir.path().join("file");
+    std::fs::write(&no_dir, "").unwrap();
+    let nowhere = cli::session(&no_dir);
+    let next = signed_in(&issuer).await;
+    assert!(nowhere.adopt(next, Replaced::Leave).await.is_err());
 
     let lines = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
     let ours: Vec<&str> = lines
         .lines()
         .filter(|line| line.contains("stridelabs_login"))
         .collect();
-    assert_eq!(ours.len(), 3, "one for each accident: {ours:#?}");
+    assert_eq!(ours.len(), 5, "one for each accident: {ours:#?}");
+    assert!(ours[3].contains("neither kept nor ended"), "{ours:#?}");
+    assert!(ours[4].contains("the new sign-in was not revoked"));
+    assert!(ours[3..].iter().all(|line| line.contains("WARN")));
     assert!(
         ours.iter().all(|line| !line.contains("canary")),
         "{ours:#?}"

@@ -14,7 +14,7 @@ use std::time::{Duration, SystemTime};
 use cli::{file, on_disk, session, signed_in, stored};
 use common::{Fault, Issuer, CLIENT, RESOURCE};
 use serde_json::json;
-use stridelabs_login::cli::{Clock, NotRevoked, Replaced, SessionError, StoreError};
+use stridelabs_login::cli::{ClientConfig, Clock, NotRevoked, Replaced, SessionError, StoreError};
 
 /// More than the refresh waits for: it is due, and the token still works.
 const DUE: u64 = 30;
@@ -432,6 +432,114 @@ async fn a_sign_in_that_cannot_be_stored_is_revoked_and_the_old_one_kept() {
     assert!(!issuer.world().is_alive(&revoked));
     assert!(issuer.world().is_alive(&kept));
     assert_eq!(on_disk(dir.path(), "refresh_token"), kept);
+}
+
+/// What `adopt` only logs: who was signed in before, and whether that is over.
+#[tokio::test]
+async fn an_app_learns_what_became_of_the_one_before() {
+    let issuer = Issuer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let session = session(dir.path());
+    let revoke = |_: &ClientConfig| Replaced::Revoke;
+    let first = signed_in(&issuer).await;
+    let done = session.adopt_with(first, revoke).await.unwrap();
+    assert!(done.replaced.is_none() && done.not_revoked.is_none());
+
+    let old = on_disk(dir.path(), "refresh_token");
+    issuer.world().subject = "bob".into();
+    let next = signed_in(&issuer).await;
+    let done = session.adopt_with(next, revoke).await.unwrap();
+    assert_eq!(done.replaced.unwrap().account.subject, "u-ada");
+    assert_eq!(done.not_revoked, None);
+    assert!(!issuer.world().is_alive(&old));
+
+    let next = signed_in(&issuer).await;
+    issuer.world().document = json!({ "revocation_endpoint": null });
+    let done = session.adopt_with(next, revoke).await.unwrap();
+    assert_eq!(done.replaced.unwrap().account.subject, "u-bob");
+    assert_eq!(done.not_revoked, Some(NotRevoked::NoEndpoint));
+    issuer.world().document = json!({});
+
+    let old = on_disk(dir.path(), "refresh_token");
+    let next = signed_in(&issuer).await;
+    let done = session.adopt_with(next, |_| Replaced::Leave).await.unwrap();
+    assert_eq!(done.not_revoked, Some(NotRevoked::Left));
+    assert!(issuer.world().is_alive(&old));
+
+    fs::write(file(dir.path()).path(), "{").unwrap();
+    let next = signed_in(&issuer).await;
+    let done = session.adopt_with(next, revoke).await.unwrap();
+    assert!(done.replaced.is_none());
+    assert!(matches!(done.not_revoked, Some(NotRevoked::Unreadable(_))));
+}
+
+/// Another process stores its own while this one is signing in: the app is
+/// asked about the login that is really replaced.
+#[tokio::test]
+async fn the_app_decides_by_the_login_that_is_replaced() {
+    let (one, other) = (Issuer::start().await, Issuer::start().await);
+    let dir = tempfile::tempdir().unwrap();
+    let session = stored(&one, dir.path(), 900).await;
+    let new = signed_in(&one).await;
+    let seen = session.login().unwrap().unwrap();
+    assert_eq!(seen.config.issuer(), one.url);
+    let theirs = signed_in(&other).await;
+    session.adopt(theirs, Replaced::Leave).await.unwrap();
+    let theirs = on_disk(dir.path(), "refresh_token");
+
+    // Only at `one` does ending a sign-in end nothing else.
+    let ending = |made: &ClientConfig| match made.issuer() == one.url {
+        true => Replaced::Revoke,
+        false => Replaced::Leave,
+    };
+    let done = session.adopt_with(new, ending).await.unwrap();
+    assert_eq!(done.not_revoked, Some(NotRevoked::Left));
+    assert_eq!(done.replaced.unwrap().config.issuer(), other.url);
+    assert!(other.world().is_alive(&theirs));
+    assert_eq!(other.world().count("/revoke"), 0);
+
+    // One that can't be stored is given up as its own provider allows, not as
+    // that of the login that stays.
+    let theirs = signed_in(&other).await;
+    session.adopt(theirs, Replaced::Revoke).await.unwrap();
+    let new = signed_in(&one).await;
+    let before = one.world().count("/revoke");
+    read_only(dir.path(), true);
+    let failed = session.adopt_with(new, ending).await;
+    read_only(dir.path(), false);
+    assert_eq!(failed.unwrap_err().not_revoked, None);
+    assert_eq!(one.world().count("/revoke"), before + 1);
+    assert_eq!(other.world().count("/revoke"), 0);
+}
+
+#[tokio::test]
+async fn an_app_learns_what_became_of_one_that_was_not_stored() {
+    let issuer = Issuer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let session = stored(&issuer, dir.path(), 900).await;
+    let kept = on_disk(dir.path(), "refresh_token");
+    for (how, document, want) in [
+        (Replaced::Revoke, json!({}), None),
+        (Replaced::Leave, json!({}), Some(NotRevoked::Left)),
+        (
+            Replaced::Revoke,
+            json!({ "revocation_endpoint": null }),
+            Some(NotRevoked::NoEndpoint),
+        ),
+    ] {
+        issuer.world().document = document;
+        let revoked = issuer.world().count("/revoke");
+        let next = signed_in(&issuer).await;
+        read_only(dir.path(), true);
+        let failed = session.adopt_with(next, |_| how).await;
+        read_only(dir.path(), false);
+        let failed = failed.unwrap_err();
+        assert!(matches!(failed.why, StoreError::Io { .. }));
+        assert_eq!(failed.not_revoked, want);
+        let told = usize::from(want.is_none());
+        assert_eq!(issuer.world().count("/revoke"), revoked + told);
+        assert_eq!(on_disk(dir.path(), "refresh_token"), kept);
+    }
 }
 
 #[tokio::test]

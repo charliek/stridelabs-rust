@@ -5,6 +5,7 @@ use std::fmt;
 use std::io;
 use std::time::{Duration, Instant};
 
+use serde::Deserialize;
 use url::Url;
 
 use super::clock::unix_now;
@@ -18,7 +19,7 @@ use crate::pkce::challenge;
 use crate::redirect::{Expected, Redirect};
 use crate::text::{error_code, prose};
 use crate::token::{self, TokenError, Tokens};
-use crate::{random_token, Secret};
+use crate::{random_token, userinfo, Secret};
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -45,8 +46,10 @@ pub enum SignInError {
 pub enum CallbackError {
     #[error("no sign-in arrived within {} minutes", .0.as_secs() / 60)]
     Timeout(Duration),
-    /// The person said no.
-    #[error("the sign-in was declined")]
+    /// The person said no, or the provider did: they may have no access to
+    /// this app. The provider's code for both is `access_denied`. The browser's
+    /// page shows its sentence about it, if it sent one.
+    #[error("the sign-in was declined, or this account may not use the app")]
     Denied,
     /// Another OAuth error. `description` is the provider's own sentence,
     /// cleaned for a terminal; whether to repeat it is the app's choice.
@@ -115,8 +118,9 @@ pub struct PastedCode {
 /// say whose [`Account`] it is, ask, then
 /// [`Session::adopt`](crate::cli::Session::adopt) or
 /// [`Session::discard`](crate::cli::Session::discard) it. One that is simply
-/// dropped lives on at the provider with nobody holding it. It can't be
-/// copied, so that it can't be kept and ended both.
+/// dropped, as by a `?` in between, lives on at the provider with nobody
+/// holding it, and a warning is logged. It can't be copied, so that it can't
+/// be kept and ended both.
 #[derive(Debug)]
 #[must_use = "a sign-in is kept with `Session::adopt` or ended with `Session::discard`"]
 pub struct SignedIn {
@@ -129,9 +133,41 @@ pub struct SignedIn {
     pub(crate) asked_at: u64,
     pub(crate) expires_in: Option<Duration>,
     pub(crate) refresh_token: Secret,
+    pub(crate) fate: Fate,
+}
+
+/// Whether anybody has decided what becomes of a sign-in. Not a `Drop` of
+/// [`SignedIn`] itself: an app could then not move the account out of it.
+#[derive(Debug, Default)]
+pub(crate) struct Fate {
+    decided: bool,
+}
+
+impl Fate {
+    pub fn decide(&mut self) {
+        self.decided = true;
+    }
+}
+
+impl Drop for Fate {
+    fn drop(&mut self) {
+        if !self.decided {
+            tracing::warn!(
+                "a new sign-in was neither kept nor ended: it lives on at the provider until it \
+                 runs out"
+            );
+        }
+    }
 }
 
 impl SignedIn {
+    /// Give it up and leave it to run out at the provider: where ending one
+    /// ends others ([`Replaced::Leave`](crate::cli::Replaced::Leave)).
+    /// Anywhere else, [`Session::discard`](crate::cli::Session::discard) it.
+    pub fn leave(mut self) {
+        self.fate.decide();
+    }
+
     /// For asking the app's own server whether it takes this person, before
     /// anything is stored or replaced. Once adopted, ask the
     /// [`Session`](crate::cli::Session) for a token instead.
@@ -141,7 +177,8 @@ impl SignedIn {
 
     /// From a token answer, once its ID token has been read. `asked` says
     /// what that must hold.
-    pub(crate) fn from_tokens(
+    pub(crate) async fn from_tokens(
+        http: &reqwest::Client,
         tokens: Tokens,
         document: Document,
         asked: &Asked<'_>,
@@ -149,15 +186,44 @@ impl SignedIn {
         let id_token = tokens
             .id_token
             .ok_or(SignInError::IdToken("there is none"))?;
-        Ok(Self {
-            account: id_token::account(&id_token, asked).map_err(SignInError::IdToken)?,
+        let account = id_token::account(&id_token, asked).map_err(SignInError::IdToken)?;
+        let mut signed_in = Self {
+            account,
             config: asked.config.clone(),
             document,
             access_token: tokens.access_token,
             asked_at: asked.now,
             expires_in: tokens.expires_in,
             refresh_token: tokens.refresh_token.ok_or(SignInError::NoRefreshToken)?,
-        })
+            fate: Fate::default(),
+        };
+        signed_in.name(http).await;
+        Ok(signed_in)
+    }
+
+    /// An ID token may leave out the email and the name, for the app to ask
+    /// for at the userinfo endpoint (OpenID Connect Core, 5.4). "Is this the
+    /// right account?" can't be answered by an id alone. It can by most people
+    /// without this, so whatever goes wrong here ends nothing.
+    async fn name(&mut self, http: &reqwest::Client) {
+        #[derive(Deserialize)]
+        struct About {
+            email: Option<String>,
+            name: Option<String>,
+        }
+        let wanted = |name| matches!(name, "email" | "profile");
+        let nameless = self.account.email.is_none() && self.account.name.is_none();
+        if !nameless || !self.config.scope().split(' ').any(wanted) {
+            return;
+        }
+        let Ok(Some(endpoint)) = self.document.userinfo(Rule::OnTheIssuersOrigin) else {
+            return;
+        };
+        let subject = &self.account.subject;
+        match userinfo::fetch(http, &endpoint, &self.access_token, subject).await {
+            Ok(About { email, name }) => self.account.describe(email, name),
+            Err(failed) => tracing::debug!("the account has no name: {}", failed.why),
+        }
     }
 }
 
@@ -298,7 +364,7 @@ impl PendingSignIn {
             max_age: self.config.max_age().map(|age| (age, self.began.elapsed())),
             now,
         };
-        SignedIn::from_tokens(tokens, self.document, &asked)
+        SignedIn::from_tokens(&self.http, tokens, self.document, &asked).await
     }
 }
 
@@ -311,12 +377,23 @@ pub(crate) fn received(expected: &Expected, query: &str) -> Option<Result<Secret
         Redirect::Error { error, .. } if error == "access_denied" => Err(CallbackError::Denied),
         Redirect::Error { error, description } => Err(CallbackError::Authorization {
             error: error_code(&error).into(),
-            description: description
-                .map(|text| prose(&text))
-                .filter(|text| !text.is_empty())
-                .map(Secret::new),
+            description: sentence(description),
         }),
         Redirect::NoCode => Err(CallbackError::MissingCode),
         Redirect::Code(code) => Ok(code),
     })
+}
+
+/// Why it was denied, in the provider's words: they are for the person at the
+/// browser. [`CallbackError::Denied`] has no place for them.
+pub(crate) fn why_denied(expected: &Expected, query: &str) -> Option<Secret> {
+    match expected.read(query) {
+        Redirect::Error { description, .. } => sentence(description),
+        _ => None,
+    }
+}
+
+fn sentence(description: Option<String>) -> Option<Secret> {
+    let text = description.map(|text| prose(&text));
+    text.filter(|text| !text.is_empty()).map(Secret::new)
 }

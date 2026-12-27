@@ -3,6 +3,11 @@
 use std::io::{self, IsTerminal};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+/// How long a browser is watched for not starting. `xdg-open` says so at once
+/// on a machine that has none, and may stay for as long as one is open.
+const WATCHED: Duration = Duration::from_secs(1);
 
 /// Opens a URL for the person. An app with links of its own passes the opener
 /// it uses for them; a test passes one that hands the URL over.
@@ -28,6 +33,9 @@ where
 /// tool call, must never open a browser, and there is nobody to answer it. A
 /// program that has no terminal by nature, such as a desktop app, passes an
 /// opener of its own.
+///
+/// It takes up to a second, to notice a browser that doesn't start. One that
+/// starts and shows nothing isn't noticed: print the address too.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemOpener;
 
@@ -44,19 +52,40 @@ impl BrowserOpener for SystemOpener {
         } else {
             "xdg-open"
         };
-        let mut child = Command::new(program)
-            .arg(url)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            // A group of its own: Ctrl-C here must not close the browser.
-            .process_group(0)
-            .spawn()?;
-        // Some handlers stay until the browser exits. Reaped in the
-        // background, so the sign-in never waits and leaves no zombie.
-        std::thread::spawn(move || child.wait());
-        Ok(())
+        start(Command::new(program).arg(url), WATCHED)
     }
+}
+
+/// Start it, and see it through its first moments: it is an error that it
+/// ends with one in that time.
+fn start(command: &mut Command, watched: Duration) -> io::Result<()> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        // A group of its own: Ctrl-C here must not close the browser.
+        .process_group(0)
+        .spawn()?;
+    let until = Instant::now() + watched;
+    loop {
+        // Before the time is looked at, so that the last moments count too.
+        if let Some(status) = child.try_wait()? {
+            let program = command.get_program().to_string_lossy();
+            return match status.success() {
+                true => Ok(()),
+                false => Err(io::Error::other(format!("{program} failed ({status})"))),
+            };
+        }
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        std::thread::sleep(left.min(Duration::from_millis(20)));
+    }
+    // Some handlers stay until the browser exits. Reaped in the background,
+    // so the sign-in doesn't wait for that and leaves no zombie.
+    std::thread::spawn(move || child.wait());
+    Ok(())
 }
 
 /// Whether a browser on this machine is one the person can see: not over ssh,
@@ -75,6 +104,32 @@ pub fn local_browser(get: impl Fn(&str) -> Option<String>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_browser_that_does_not_start_is_noticed() {
+        let run = |script: &str, watched: u64| {
+            let began = Instant::now();
+            let watched = Duration::from_millis(watched);
+            let started = start(Command::new("sh").args(["-c", script, "sh"]), watched);
+            (started.map_err(|err| err.to_string()), began.elapsed())
+        };
+        let (failed, _) = run("sleep 0.1; exit 3", 10_000);
+        let failed = failed.unwrap_err();
+        assert!(
+            failed.contains("sh failed") && failed.contains('3'),
+            "{failed}"
+        );
+        // Also in the last moments, after a time too short for a second look.
+        let mut late = Command::new("sh");
+        late.args(["-c", "exit 3"]);
+        assert!((0..50).any(|_| start(&mut late, Duration::from_millis(15)).is_err()));
+        // One that hands the address over and ends is not waited for.
+        let (handed_over, took) = run("exit 0", 10_000);
+        assert!(handed_over.is_ok() && took < Duration::from_secs(5));
+        // Nor is one that stays, whatever it ends with.
+        let (stays, took) = run("sleep 10; exit 3", 200);
+        assert!(stays.is_ok() && took < Duration::from_secs(8), "{took:?}");
+    }
 
     #[test]
     fn a_browser_is_local_with_a_display_and_no_ssh() {

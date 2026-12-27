@@ -25,7 +25,7 @@ use tokio::sync::mpsc;
 use tokio::task::{AbortHandle, JoinSet};
 
 use super::pages::{Page, Pages};
-use super::sign_in::{received, CallbackError};
+use super::sign_in::{received, why_denied, CallbackError};
 use crate::redirect::Expected;
 use crate::Secret;
 
@@ -238,7 +238,10 @@ fn route(
     };
     let page = match &outcome {
         Ok(_) => pages.received(),
-        Err(CallbackError::Denied) => pages.failed("access_denied", None),
+        Err(CallbackError::Denied) => {
+            let why = why_denied(expected, query);
+            pages.failed("access_denied", why.as_ref().map(Secret::expose))
+        }
         Err(CallbackError::Authorization { error, description }) => {
             pages.failed(error, description.as_ref().map(Secret::expose))
         }
