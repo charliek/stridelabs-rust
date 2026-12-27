@@ -8,12 +8,14 @@ mod common;
 use cli::{browser_sign_in, config, follows, signed_in};
 use common::{client, Fault, Issuer, RESOURCE};
 use serde_json::json;
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use stridelabs_login::cli::{
-    begin_device, begin_pasted, sign_in, sign_in_or_stop, CallbackError, ClientConfig, DeviceError,
-    ListenerOptions, NotRevoked, Pages, Replaced, SignInError, Way,
+    begin_device, begin_device_or_stop, begin_pasted, begin_pasted_or_stop, sign_in,
+    sign_in_or_stop, CallbackError, ClientConfig, DeviceError, ListenerOptions, NotRevoked, Pages,
+    Replaced, SignInError, Way,
 };
 use stridelabs_login::{DiscoveryError, TokenError, TransportError};
 use tokio::sync::Notify;
@@ -678,6 +680,61 @@ async fn an_exchange_that_fails_says_so_and_happens_once() {
     issuer.world().tokens = json!({ "id_token": null });
     let none = browser_sign_in(&issuer, &config(&issuer)).await;
     assert!(matches!(none, Err(SignInError::IdToken { .. })));
+}
+
+/// Ctrl-C while the provider is first asked, and has yet to answer.
+#[tokio::test]
+async fn a_slow_provider_does_not_hold_a_stop_up() {
+    /// Whether that ended in `Stopped`.
+    async fn stops(way: Way, issuer: &Issuer, stop: impl Future<Output = ()>) -> bool {
+        let (http, config) = (client(), config(issuer));
+        let options = ListenerOptions::new(Pages::new("Test App"));
+        let browser = |_: &str| panic!("a browser was opened");
+        let why = match way {
+            Way::Browser => sign_in_or_stop(&http, &config, &browser, &options, stop)
+                .await
+                .unwrap_err(),
+            Way::Paste => begin_pasted_or_stop(&http, &config, stop)
+                .await
+                .unwrap_err(),
+            Way::Code => {
+                let why = begin_device_or_stop(&http, &config, stop)
+                    .await
+                    .unwrap_err();
+                assert_eq!(why.not_revoked(), None);
+                return matches!(why, DeviceError::Stopped { .. });
+            }
+        };
+        assert_eq!(why.not_revoked(), None);
+        matches!(why, SignInError::Stopped { .. })
+    }
+    for (way, late) in [
+        (Way::Browser, "/discovery"),
+        (Way::Paste, "/discovery"),
+        (Way::Code, "/discovery"),
+        (Way::Code, "/device"),
+    ] {
+        let issuer = Issuer::start().await;
+        issuer.world().late = Some(late);
+        let start = Instant::now();
+        let asked = async {
+            while issuer.world().count(late) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        assert!(stops(way, &issuer, asked).await, "{way:?} {late}");
+        // Not only when the question has run out of time, which is 10 seconds.
+        let took = start.elapsed();
+        assert!(took < Duration::from_secs(5), "{way:?} {late}: {took:?}");
+    }
+
+    // And without one they are what they are called after.
+    let (issuer, http) = (Issuer::start().await, client());
+    let (config, never) = (config(&issuer), std::future::pending);
+    let begun = begin_pasted_or_stop(&http, &config, never()).await;
+    begun.unwrap();
+    let begun = begin_device_or_stop(&http, &config, never()).await;
+    begun.unwrap();
 }
 
 /// Nothing a program is likely to print shows a token, a code, a verifier or

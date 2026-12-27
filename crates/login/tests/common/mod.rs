@@ -93,6 +93,8 @@ pub struct World {
     /// As Keycloak: revoking one refresh token ends every sign-in.
     pub revokes_all: bool,
     pub faults: VecDeque<Fault>,
+    /// What is asked here, at `/discovery` or `/device`, waits for an hour.
+    pub late: Option<&'static str>,
     /// Polls that are answered `authorization_pending` before the approval.
     pub pending_polls: usize,
     /// Every request: its path, its form, and its Authorization header.
@@ -249,6 +251,12 @@ impl Issuer {
         form
     }
 
+    async fn late(&self, path: &str) {
+        if self.world().late == Some(path) {
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+        }
+    }
+
     /// Play the person with a browser: open the authorize URL, sign in, and
     /// say where the browser was sent back to.
     pub async fn browse(&self, authorize_url: &str) -> Url {
@@ -304,6 +312,7 @@ fn refuse(error: &str) -> Response {
 
 async fn document(State(issuer): State<Issuer>, headers: HeaderMap) -> Response {
     issuer.log("/discovery", &headers, "");
+    issuer.late("/discovery").await;
     let url = &issuer.url;
     let mut document = json!({
         "issuer": url,
@@ -510,6 +519,7 @@ async fn revoke(State(issuer): State<Issuer>, headers: HeaderMap, body: String) 
 
 async fn device(State(issuer): State<Issuer>, headers: HeaderMap, body: String) -> Response {
     let form = issuer.log("/device", &headers, &body);
+    issuer.late("/device").await;
     let mut world = issuer.world();
     if let Some(error) = world.device.get("error").and_then(Value::as_str) {
         return refuse(error);

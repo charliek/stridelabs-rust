@@ -59,7 +59,7 @@ pub enum SignInError {
         /// used again, as RFC 6749 (4.1.2) wants.
         not_revoked: Option<NotRevoked>,
     },
-    /// The app stopped it ([`sign_in_or_stop`]).
+    /// The app stopped it ([`sign_in_or_stop`], [`begin_pasted_or_stop`]).
     #[error("the sign-in was stopped")]
     #[non_exhaustive]
     Stopped {
@@ -453,6 +453,9 @@ pub async fn sign_in_or_stop(
 /// [`PendingSignIn::authorize_url`] there; the redirect goes to a loopback
 /// address where nothing listens, and they bring that address back
 /// ([`PendingSignIn::read_address`]).
+///
+/// It hears of no Ctrl-C: [`begin_pasted_or_stop`] is for that. To drop it
+/// leaves nothing behind.
 pub async fn begin_pasted(
     http: &reqwest::Client,
     config: &ClientConfig,
@@ -464,6 +467,20 @@ pub async fn begin_pasted(
         chosen => chosen,
     };
     begin(http, config, &redirect_uri(port)).await
+}
+
+/// [`begin_pasted`], until `stop` is ready: [`ctrl_c`](super::ctrl_c), say. It
+/// then ends in [`SignInError::Stopped`] at once, as no sign-in has begun.
+pub async fn begin_pasted_or_stop(
+    http: &reqwest::Client,
+    config: &ClientConfig,
+    stop: impl Future<Output = ()>,
+) -> Result<PendingSignIn, SignInError> {
+    tokio::select! {
+        biased;
+        () = stop => Err(SignInError::Stopped { not_revoked: None }),
+        begun = begin_pasted(http, config) => begun,
+    }
 }
 
 impl PendingSignIn {

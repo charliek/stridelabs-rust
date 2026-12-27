@@ -26,6 +26,12 @@ static PRESSED: LazyLock<watch::Sender<bool>> = LazyLock::new(|| watch::Sender::
 /// program still runs by then, `note` is written to stderr to say so. (Where
 /// that end is held up, as by a stdout that has stalled, it is by SIGKILL.)
 ///
+/// So every step after this has to ask [`ctrl_c`], the first question to the
+/// provider too: [`begin_device`](super::begin_device) and
+/// [`begin_pasted`](super::begin_pasted) hear of no key,
+/// [`begin_device_or_stop`](super::begin_device_or_stop) and
+/// [`begin_pasted_or_stop`](super::begin_pasted_or_stop) do.
+///
 /// Only the first call counts. Nothing is listened for, and [`ctrl_c`] never
 /// ready, if the program was started with the key ignored, as a script does with
 /// what it runs in the background (`&`): the key is then meant for the script.

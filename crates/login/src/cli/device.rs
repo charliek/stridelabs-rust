@@ -76,7 +76,8 @@ pub enum DeviceError {
         /// what it was used for, as RFC 6749 (4.1.2) wants of every code.
         not_revoked: Option<NotRevoked>,
     },
-    /// The app stopped the wait ([`PendingDevice::wait_or_stop`]).
+    /// The app stopped it ([`begin_device_or_stop`],
+    /// [`PendingDevice::wait_or_stop`]).
     #[error("the sign-in was stopped")]
     #[non_exhaustive]
     Stopped {
@@ -139,6 +140,10 @@ struct Prompt {
 
 /// Ask the provider for a code. [`max_age`](ClientConfig::with_max_age) is not
 /// part of this grant: how fresh the approval must be is the provider's rule.
+///
+/// It hears of no Ctrl-C: [`begin_device_or_stop`] is for that. To drop it
+/// leaves no sign-in behind, at most a code that nobody has seen and that runs
+/// out.
 pub async fn begin_device(
     http: &reqwest::Client,
     config: &ClientConfig,
@@ -187,6 +192,20 @@ pub async fn begin_device(
         }),
         deadline: asked_at + Duration::from_secs(prompt.expires_in.min(LONGEST)),
     })
+}
+
+/// [`begin_device`], until `stop` is ready: [`ctrl_c`](super::ctrl_c), say. It
+/// then ends in [`DeviceError::Stopped`] at once, as no sign-in has begun.
+pub async fn begin_device_or_stop(
+    http: &reqwest::Client,
+    config: &ClientConfig,
+    stop: impl Future<Output = ()>,
+) -> Result<PendingDevice, DeviceError> {
+    tokio::select! {
+        biased;
+        () = stop => Err(DeviceError::Stopped { not_revoked: None }),
+        begun = begin_device(http, config) => begun,
+    }
 }
 
 impl Prompt {
