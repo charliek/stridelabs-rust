@@ -5,12 +5,18 @@
 mod cli;
 mod common;
 
+use std::future::Future;
+use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 use cli::{config, session};
 use common::{client, Fault, Issuer, RESOURCE};
 use serde_json::json;
-use stridelabs_login::cli::{begin_device, DeviceError, Replaced, SignInError};
+use stridelabs_login::cli::{
+    begin_device, ClientConfig, DeviceError, Helps, NotRevoked, Replaced, SignInError,
+};
+use tokio::sync::Notify;
 
 #[tokio::test]
 async fn a_code_typed_elsewhere_signs_in() {
@@ -108,6 +114,203 @@ async fn an_answer_that_takes_past_the_end_is_waited_for() {
     issuer.world().faults.push_back(slow);
     let pending = begin_device(&client(), &config(&issuer)).await.unwrap();
     let _ = pending.wait().await.unwrap();
+}
+
+fn revoking(issuer: &Issuer) -> ClientConfig {
+    config(issuer).with_ending(Replaced::Revoke)
+}
+
+/// When the provider has been asked for the tokens this often, and its answer
+/// has most likely come, or been lost. It is as good if it hasn't, and on a
+/// machine that stands still this is ready before anything more is asked.
+async fn asked(issuer: &Issuer, times: usize) {
+    let over = || {
+        let world = issuer.world();
+        let since = world.asked_at.map(|at| at.elapsed());
+        world.count("/token") >= times && since > Some(Duration::from_millis(100))
+    };
+    while !over() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+fn lost() -> Option<NotRevoked> {
+    let why = "the answer that may have held it was lost";
+    Some(NotRevoked::Failed(why.into()))
+}
+
+/// Sign in with a code, and stop when `stop` is ready. Why a sign-in lives on.
+async fn stopped(config: &ClientConfig, stop: impl Future<Output = ()>) -> Option<NotRevoked> {
+    let pending = begin_device(&client(), config).await.unwrap();
+    match pending.wait_or_stop(stop).await {
+        Err(err @ DeviceError::Stopped { .. }) => err.not_revoked().cloned(),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The provider signed them in, its answer never came, and they press Ctrl-C.
+#[tokio::test]
+async fn a_stop_after_a_lost_answer_ends_what_it_held() {
+    for fault in [Fault::Drop, Fault::Truncate] {
+        let issuer = Issuer::start().await;
+        issuer.world().faults.push_back(fault);
+        let left = stopped(&revoking(&issuer), asked(&issuer, 1)).await;
+        assert_eq!(left, None);
+        let world = issuer.world();
+        assert_eq!((world.count("/token"), world.living()), (2, 0));
+        assert!(!world.overlapped);
+    }
+}
+
+/// What was lost was a proxy's answer, and so the last question brings the
+/// tokens.
+#[tokio::test]
+async fn what_the_last_question_brings_is_ended() {
+    let issuer = Issuer::start().await;
+    let away = || Fault::Answer(503, json!({}));
+    issuer.world().faults.push_back(away());
+    let left = stopped(&revoking(&issuer), asked(&issuer, 1)).await;
+    assert_eq!(left, None);
+    {
+        let world = issuer.world();
+        assert_eq!((world.count("/token"), world.count("/revoke")), (2, 1));
+        assert_eq!(world.living(), 0);
+    }
+
+    // Where that can't be ended it isn't begun, and nor is it without a word.
+    for config in [
+        config(&issuer).with_ending(Replaced::Leave),
+        config(&issuer),
+    ] {
+        let issuer_was_asked = issuer.world().count("/token");
+        issuer.world().faults.push_back(away());
+        let left = stopped(&config, asked(&issuer, issuer_was_asked + 1)).await;
+        assert_eq!(left, lost());
+        let world = issuer.world();
+        assert_eq!(world.count("/token"), issuer_was_asked + 1);
+        assert_eq!(world.living(), 0);
+    }
+}
+
+/// Else it could begin the sign-in that it is to prevent.
+#[tokio::test]
+async fn a_stop_asks_nothing_when_no_answer_is_missing() {
+    let issuer = Issuer::start().await;
+    let left = stopped(&revoking(&issuer), async {}).await;
+    assert_eq!((left, issuer.world().count("/token")), (None, 0));
+    // A lost one is no matter once the provider says that it still waits.
+    let nothing = Fault::Answer(503, json!({}));
+    issuer.world().faults.push_back(nothing);
+    issuer.world().pending_polls = 1;
+    let left = stopped(&revoking(&issuer), asked(&issuer, 2)).await;
+    assert_eq!((left, issuer.world().count("/token")), (None, 2));
+    assert_eq!(issuer.world().living(), 0);
+}
+
+#[tokio::test]
+async fn a_question_on_its_way_is_heard_out() {
+    for (ending, left, living) in [
+        (Replaced::Revoke, None, 0),
+        (Replaced::Leave, Some(NotRevoked::Left), 1),
+    ] {
+        let issuer = Issuer::start().await;
+        let gate = Arc::new(Notify::new());
+        issuer.world().faults.push_back(Fault::Gate(gate.clone()));
+        let config = config(&issuer).with_ending(ending);
+        // The answer can come only once the stop has.
+        let stop = async {
+            asked(&issuer, 1).await;
+            gate.notify_one();
+        };
+        assert_eq!(stopped(&config, stop).await, left);
+        let world = issuer.world();
+        assert_eq!((world.count("/token"), world.living()), (1, living));
+    }
+}
+
+/// The tokens are there, and whose they are is still being asked.
+#[tokio::test]
+async fn a_stop_as_the_sign_in_comes_ends_it() {
+    let issuer = Issuer::start().await;
+    issuer.world().claims = json!({ "email": null, "name": null });
+    // Not woken by anything: so it is looked at when the wait goes on by
+    // itself, and that is next when the sign-in is there.
+    let stop = std::future::poll_fn(|_| match issuer.world().count("/userinfo") {
+        0 => Poll::Pending,
+        _ => Poll::Ready(()),
+    });
+    assert_eq!(stopped(&revoking(&issuer), stop).await, None);
+    assert_eq!(issuer.world().living(), 0);
+}
+
+#[tokio::test]
+async fn a_stop_says_when_nothing_could_be_learned() {
+    // The last question is lost as well.
+    let issuer = Issuer::start().await;
+    let nothing = || Fault::Answer(503, json!({}));
+    issuer.world().faults.extend([Fault::Drop, nothing()]);
+    let left = stopped(&revoking(&issuer), asked(&issuer, 1)).await;
+    assert_eq!((left, issuer.world().living()), (lost(), 1));
+
+    // Or it brings nothing that tells: slauth says `slow_down` too while it is
+    // still at work on the question before.
+    let issuer = Issuer::start().await;
+    let slow_down = Fault::Answer(400, json!({ "error": "slow_down" }));
+    issuer.world().faults.extend([Fault::Drop, slow_down]);
+    let left = stopped(&revoking(&issuer), asked(&issuer, 1)).await;
+    assert_eq!((left, issuer.world().living()), (lost(), 1));
+
+    // The provider is down: it has 8 seconds, by a clock that is paused once
+    // the question is on its way.
+    let issuer = Issuer::start().await;
+    let hold = Fault::Hold(Duration::from_secs(60));
+    issuer.world().faults.push_back(hold);
+    let began = std::time::Instant::now();
+    let config = revoking(&issuer);
+    let pending = begin_device(&client(), &config).await.unwrap();
+    let asked = tokio::sync::Mutex::new(None);
+    let stop = async {
+        issuer.pause_at("/token").await;
+        *asked.lock().await = Some(tokio::time::Instant::now());
+    };
+    let ended = pending.wait_or_stop(stop).await.unwrap_err();
+    assert_eq!(ended.not_revoked().cloned(), lost());
+    let waited = asked.into_inner().unwrap().elapsed();
+    assert!(waited < Duration::from_secs(9), "{waited:?}");
+    assert!(began.elapsed() < Duration::from_secs(20));
+}
+
+/// The code is good only once, so the person begins again.
+#[tokio::test]
+async fn a_lost_answer_says_so_in_the_end() {
+    // Asked again, the provider ends what it had begun.
+    let issuer = Issuer::start().await;
+    issuer.world().faults.push_back(Fault::Drop);
+    let pending = begin_device(&client(), &config(&issuer)).await.unwrap();
+    let ended = pending.wait().await.unwrap_err();
+    assert!(matches!(ended, DeviceError::AnswerLost { .. }), "{ended:?}");
+    assert_eq!(
+        (ended.not_revoked(), ended.helps()),
+        (None, Helps::SigningIn)
+    );
+    assert_eq!(issuer.world().living(), 0);
+
+    // Whatever else it says then is not what matters.
+    let issuer = Issuer::start().await;
+    let refused = Fault::Answer(400, json!({ "error": "unauthorized_client" }));
+    issuer.world().faults.extend([Fault::Drop, refused]);
+    let pending = begin_device(&client(), &config(&issuer)).await.unwrap();
+    let ended = pending.wait().await.unwrap_err();
+    assert!(matches!(ended, DeviceError::AnswerLost { .. }), "{ended:?}");
+    assert_eq!(ended.not_revoked().cloned(), lost());
+
+    // The code ends before the provider says anything more.
+    let issuer = Issuer::start().await;
+    let pending = begin_device(&client(), &config(&issuer)).await.unwrap();
+    let (ended, ()) = tokio::join!(pending.wait(), issuer.lose_every_answer());
+    let ended = ended.unwrap_err();
+    assert!(matches!(ended, DeviceError::AnswerLost { .. }), "{ended:?}");
+    assert_eq!(ended.not_revoked().cloned(), lost());
 }
 
 #[tokio::test]

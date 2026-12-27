@@ -2906,6 +2906,7 @@ dependencies = [
  "aws-lc-rs",
  "axum",
  "base64 0.22.1",
+ "futures-util",
  "http",
  "rand 0.10.3",
  "reqwest",

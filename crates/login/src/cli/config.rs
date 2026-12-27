@@ -136,9 +136,10 @@ impl ClientConfig {
         self
     }
 
-    /// What becomes of a sign-in that the crate refuses, as when its ID token
-    /// is another client's: the provider has begun it by then, and the app
-    /// never holds it, so it can't be asked afterwards. The same answer as
+    /// What becomes of a sign-in that the app never holds: one that the crate
+    /// refuses, as when its ID token is another client's, or one that comes
+    /// when the app has stopped waiting for a code. The provider has begun it
+    /// by then, and the app can't be asked afterwards. The same answer as
     /// [`Session::settle`](crate::cli::Session::settle)'s `ending` gives for
     /// this provider. Until this says [`Replaced::Revoke`], it is left to run
     /// out, and unless this says [`Replaced::Leave`], a warning is logged.

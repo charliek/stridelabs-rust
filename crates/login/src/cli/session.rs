@@ -56,7 +56,7 @@ const LOCK: Duration = Duration::from_secs(45);
 
 /// How long a provider has to end a sign-in while the person waits for nothing
 /// else: they are signed in with another by then, or this one was refused.
-const ENDING: Duration = Duration::from_secs(8);
+pub(super) const ENDING: Duration = Duration::from_secs(8);
 
 /// The access token's life when the provider does not say.
 const LIFE: Duration = Duration::from_secs(5 * 60);

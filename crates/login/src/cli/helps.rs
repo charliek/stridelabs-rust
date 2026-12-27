@@ -87,7 +87,9 @@ impl DeviceError {
     /// way may do.
     pub fn helps(&self) -> Helps {
         match self {
-            Self::Denied {} | Self::Expired => Helps::SigningIn,
+            Self::Denied {} | Self::Expired | Self::AnswerLost { .. } | Self::Stopped { .. } => {
+                Helps::SigningIn
+            }
             Self::ClientNotAllowed => Helps::TheOperator,
             Self::Refused(err) => token(err),
             Self::SignIn(err) => err.helps(),
@@ -212,6 +214,11 @@ mod tests {
         for (err, helps) in [
             (DeviceError::Denied {}, Helps::SigningIn),
             (DeviceError::Expired, Helps::SigningIn),
+            (
+                DeviceError::AnswerLost { not_revoked: None },
+                Helps::SigningIn,
+            ),
+            (DeviceError::Stopped { not_revoked: None }, Helps::SigningIn),
             (DeviceError::ClientNotAllowed, Helps::TheOperator),
             (DeviceError::Refused(away().into()), Helps::Waiting),
             (DeviceError::NotOffered, Helps::Nothing),
