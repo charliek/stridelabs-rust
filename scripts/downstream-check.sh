@@ -18,7 +18,9 @@
 # How it works, and why it is not `cargo test` in the consumer's checkout:
 #   - The consumer ref is `git archive`d into $WORK/<consumer>, a fresh
 #     directory every run. No worktree metadata, and the consumer's real repo
-#     and Cargo.lock are never touched.
+#     and Cargo.lock are never touched. The archive is then committed to a git
+#     repository of its own, because some consumers' tests and build scripts ask
+#     git for the files or the commit; that commit is not the consumer's.
 #   - Every stridelabs-* crate is overridden with `--config
 #     'patch."<git url>".<crate>.path=...'` pointing at this checkout. [patch]
 #     is keyed by the source URL, so it applies to a consumer that pins by
@@ -76,16 +78,15 @@
 #              case the caller's value is passed through and is what preflight
 #              checks. A tapper ref from before tapper plan 017 C-3 does not read
 #              it and uses 4443 itself, so setting it is harmless there.
+#              With many cores its tests need more connections than Postgres's
+#              default of 100 (`-c max_connections=600`).
 #              There is no default for the database and Redis variables, on
 #              purpose: tapper's own tests fail rather than skip without them,
 #              and a default would be the dev database. See "tapper-rs" in
 #              tapper's CLAUDE.md.
 #   slauth     a Postgres superuser. Tests use their own default (the repo's
 #              docker compose, localhost:5433) unless DOWNSTREAM_SLAUTH_DATABASE_URL
-#              is set; the ambient DATABASE_URL is never inherited. The
-#              adoption tests also run `uv run alembic` in the archived
-#              backend/, so `uv` and its private-index setup must work in
-#              this shell.
+#              is set; the ambient DATABASE_URL is never inherited.
 #   spendwise  a Postgres, the same way (default localhost:5437, override
 #              DOWNSTREAM_SPENDWISE_DATABASE_URL). This script does not
 #              provision it.
@@ -174,6 +175,10 @@
 
 set -uo pipefail
 
+# Started from a git hook, git's own variables name the caller's repository, and
+# would win over every `git -C` below, the ones that write included.
+while IFS= read -r v; do unset "$v"; done < <(git rev-parse --local-env-vars)
+
 LIB=${DOWNSTREAM_LIB:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}
 # Empty when no default can be formed (HOME unset); refused once die exists.
 if [ -n "${DOWNSTREAM_SCRATCH:-}" ]; then
@@ -186,7 +191,6 @@ else
   SCRATCH=''
 fi
 LIB_URL='https://github.com/charliek/stridelabs-rust.git'
-CRATES='config observability http auth testing mcp redis gcp inworld postgres perplexity voice'
 KNOWN_CONSUMERS='tapper slauth limen imgmcp spendwise slaudio lumen parcel'
 
 usage() {
@@ -372,7 +376,7 @@ load_consumer() {
       ;;
     slauth)
       C_REPO=$(default_repo slauth)
-      C_CRATE=backend-rs
+      C_CRATE=backend
       C_KIND=required
       C_CLIPPY_FLAGS=(--all-targets)
       ;;
@@ -725,7 +729,6 @@ preflight() {
       fi
       ;;
     slauth)
-      need_cmd uv
       need_default_postgres 5433 "docker compose up -d postgres in slauth"
       ;;
     spendwise)
@@ -1107,6 +1110,15 @@ prepare_archive() {
   rm -rf -- "${C_DIR:?}"
   mkdir -p -- "$C_DIR" || return 1
   git -C "$C_REPO" archive --format=tar "$C_SHA" | tar -x -C "$C_DIR" || return 1
+  # With none of the caller's git settings, whose filters and hooks could run
+  # programs, and no template. `--force`, as a consumer can have committed a
+  # file that it now ignores.
+  (
+    export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+    cd "$C_DIR" && git init --quiet --template= && git add --all --force &&
+      git -c user.name=downstream-check -c user.email=downstream-check@localhost \
+        commit --quiet --message "$C_NAME $C_SHA"
+  ) || return 1
   # mise refuses config files it has not been told to trust. These are byte
   # copies of the consumer's own committed files, so trusting them is safe.
   local f
@@ -1193,8 +1205,14 @@ for c in "${CONSUMERS[@]}"; do
 done
 [ "$PATH_BAD" = 0 ] || exit 2
 
+# Every crate of this checkout, so that a new one is never left out.
+CRATES=''
 PATCH=()
-for c in $CRATES; do
+for c in "$LIB"/crates/*/Cargo.toml; do
+  [ -f "$c" ] || die "no crate found in $LIB/crates"
+  c=${c%/Cargo.toml}
+  c=${c##*/}
+  CRATES="$CRATES${CRATES:+ }$c"
   PATCH+=(--config "patch.\"$LIB_URL\".stridelabs-$c.path=\"$LIB/crates/$c\"")
 done
 
