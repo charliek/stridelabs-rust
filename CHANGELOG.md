@@ -11,6 +11,15 @@ for a consumer's pin.
 
 ## [Unreleased]
 
+### The consumer check runs for slauth again
+
+`scripts/downstream-check.sh` looks for slauth's workspace in `backend/`, where it
+has moved, and no longer asks for `uv`. It takes the crates from `crates/`, not from
+a list of its own, which lacked stridelabs-login. A consumer's archive is a git
+repository now: slauth's tests ask git for the files, and imgmcp's build script for
+the commit.
+**No crate changes.**
+
 ## [0.15.0] - 2026-12-27
 
 ### ML-DSA-44 access tokens, opt-in (stridelabs-auth, stridelabs-mcp)
