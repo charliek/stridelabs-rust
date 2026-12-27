@@ -22,6 +22,8 @@
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use tokio::time::timeout;
+
 use super::clock::{from_unix, unix_seconds, Clock, SystemClock};
 use super::id_token::Account;
 use super::sign_in::SignedIn;
@@ -50,6 +52,10 @@ const PAUSE: Duration = Duration::from_secs(1);
 
 /// How long the lock is waited for.
 const LOCK: Duration = Duration::from_secs(45);
+
+/// How long the provider of a replaced login has to end it. The person is
+/// signed in by then and waits for nothing else.
+const ENDING: Duration = Duration::from_secs(8);
 
 /// The access token's life when the provider does not say.
 const LIFE: Duration = Duration::from_secs(5 * 60);
@@ -157,6 +163,30 @@ pub struct NotAdopted {
     pub why: StoreError,
     /// Why the new sign-in lives on at the provider, when it does.
     pub not_revoked: Option<NotRevoked>,
+}
+
+/// A new sign-in that the person and the app's server agreed to, stored.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct Kept<T> {
+    /// What they agreed with.
+    pub answer: T,
+    pub adopted: Adopted,
+}
+
+/// A new sign-in that wasn't stored. What was there before stays. There are
+/// these two reasons and no more: a match needs no arm that couldn't say what
+/// became of a sign-in.
+#[derive(Debug)]
+pub enum NotKept<E> {
+    /// The person or the app's server said no.
+    #[non_exhaustive]
+    Refused {
+        why: E,
+        /// Why the sign-in lives on at the provider, when it does.
+        not_revoked: Option<NotRevoked>,
+    },
+    NotStored(NotAdopted),
 }
 
 /// What signing out did.
@@ -383,7 +413,10 @@ impl Session {
     ///
     /// `ending` is asked how a sign-in made with that configuration may be
     /// given up: the one that was replaced, which another process may have
-    /// stored a moment ago, or the new one when it could not be stored.
+    /// stored a moment ago, or the new one when it could not be stored. It is
+    /// asked just before that is done, with the new one stored already if it
+    /// can be. So an app can tell the person from there: the provider of a
+    /// replaced login has 8 seconds to end it.
     pub async fn adopt_with(
         &self,
         mut signed_in: SignedIn,
@@ -392,13 +425,7 @@ impl Session {
         let before = match self.store(&signed_in).await {
             Ok(before) => before,
             Err(why) => {
-                let not_revoked = match ending(&signed_in.config) {
-                    Replaced::Revoke => self.discard(signed_in).await.err(),
-                    Replaced::Leave => {
-                        signed_in.leave();
-                        Some(NotRevoked::Left)
-                    }
-                };
+                let not_revoked = self.give_up(signed_in, ending).await;
                 return Err(NotAdopted { why, not_revoked });
             }
         };
@@ -409,7 +436,12 @@ impl Session {
             Err(err) => (None, Some(NotRevoked::Unreadable(err.to_string()))),
             Ok(Some(login)) => {
                 let not_revoked = match ending(&login.config) {
-                    Replaced::Revoke => self.revoke_stored(&login).await.err(),
+                    Replaced::Revoke => timeout(ENDING, self.revoke_stored(&login))
+                        .await
+                        .unwrap_or_else(|_| {
+                            Err(NotRevoked::Failed("the provider took too long".into()))
+                        })
+                        .err(),
                     Replaced::Leave => Some(NotRevoked::Left),
                 };
                 (Some(LoginDetails::of(login)), not_revoked)
@@ -419,6 +451,50 @@ impl Session {
             replaced,
             not_revoked,
         })
+    }
+
+    /// The end of signing in, whatever the person and the app's server said:
+    /// store the sign-in if `agreed` is `Ok`, as
+    /// [`adopt_with`](Self::adopt_with) does, and give it up if not.
+    ///
+    /// Ask them first, in a function that only borrows the [`SignedIn`]: then a
+    /// `?` in there can't drop it. Asking happens outside, and not in a closure
+    /// given to this, because a blocking HTTP client can't be used inside a
+    /// runtime.
+    ///
+    /// `ending` is also asked about a sign-in that was refused: where ending
+    /// one ends others, this one may take the login that stays with it.
+    pub async fn settle<T, E>(
+        &self,
+        signed_in: SignedIn,
+        ending: impl Fn(&ClientConfig) -> Replaced,
+        agreed: Result<T, E>,
+    ) -> Result<Kept<T>, NotKept<E>> {
+        match agreed {
+            Ok(answer) => match self.adopt_with(signed_in, ending).await {
+                Ok(adopted) => Ok(Kept { answer, adopted }),
+                Err(err) => Err(NotKept::NotStored(err)),
+            },
+            Err(why) => {
+                let not_revoked = self.give_up(signed_in, ending).await;
+                Err(NotKept::Refused { why, not_revoked })
+            }
+        }
+    }
+
+    /// Give up one that isn't stored, as `ending` says; or why it lives on.
+    async fn give_up(
+        &self,
+        signed_in: SignedIn,
+        ending: impl Fn(&ClientConfig) -> Replaced,
+    ) -> Option<NotRevoked> {
+        match ending(&signed_in.config) {
+            Replaced::Revoke => self.discard(signed_in).await.err(),
+            Replaced::Leave => {
+                signed_in.leave();
+                Some(NotRevoked::Left)
+            }
+        }
     }
 
     /// Store it, and give back what it replaced. One that can't be read is

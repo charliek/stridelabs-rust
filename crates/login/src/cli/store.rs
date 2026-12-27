@@ -144,10 +144,17 @@ impl LoginFile {
         let file = match open_options().read(true).open(&self.path) {
             Ok(file) => file,
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(err) if is_symlink(&err) => return Err(self.unusable("is a symbolic link")),
+            // The same error can be about a directory above it.
+            Err(err) if is_symlink(&err) && self.path.is_symlink() => {
+                return Err(self.unusable("is a symbolic link"));
+            }
             Err(err) => return Err(self.io(err)),
         };
         let found = file.metadata().map_err(|err| self.io(err))?;
+        // A new login can't be renamed over it, as it can over all else here.
+        if found.is_dir() {
+            return Err(self.io(ErrorKind::IsADirectory.into()));
+        }
         if !found.is_file() {
             return Err(self.unusable("is not a file"));
         }
@@ -226,8 +233,7 @@ impl LoginFile {
             .map_err(failed)?;
         let found = lock.metadata().map_err(failed)?;
         if !found.is_file() || !is_ours(&found) {
-            let why = "is not a lock file of this user's".into();
-            return Err(StoreError::Unusable { path, why });
+            return Err(failed(not_ours("it is not a lock file of this user's")));
         }
         // A strict umask takes away the owner's own access too, and then no
         // other process could ever open it: the file is never replaced.
@@ -357,7 +363,9 @@ impl Reserved<'_> {
         };
         let json = serde_json::to_vec_pretty(&stored).expect("strings and numbers serialize");
         if json.len() as u64 > MAX_FILE {
-            return Err(file.unusable("would be too large for a login"));
+            // Not `Unusable`, which is about the login that is there.
+            let vast = "the login is too large to store";
+            return Err(file.io(io::Error::new(ErrorKind::InvalidData, vast)));
         }
         self.replace(&json).map_err(|err| file.io(err))
     }
@@ -399,6 +407,11 @@ fn is_ours(found: &Metadata) -> bool {
     found.uid() == rustix::process::geteuid().as_raw()
 }
 
+/// Signing in again doesn't mend it, so it is no [`StoreError::Unusable`].
+fn not_ours(why: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, why)
+}
+
 /// Make `dir`, and what is missing above it, for this user alone. It is for
 /// logins alone, so one that others can enter is tightened, not refused. One
 /// that belongs to somebody else is: its owner could swap the files in it.
@@ -413,10 +426,7 @@ fn make_private(dir: &Path) -> Result<(), StoreError> {
     let open = File::open(dir).map_err(failed)?;
     let found = open.metadata().map_err(failed)?;
     if !is_ours(&found) {
-        return Err(StoreError::Unusable {
-            path: dir.to_path_buf(),
-            why: "belongs to another user".into(),
-        });
+        return Err(failed(not_ours("it belongs to another user")));
     }
     if found.permissions().mode() & 0o077 != 0 {
         let private = Permissions::from_mode(0o700);
@@ -604,9 +614,18 @@ mod tests {
         assert_eq!(file.read().unwrap(), Some(login("rt-2")));
         assert_eq!(real.read().unwrap(), Some(login("rt-1")));
 
+        let round = dir.path().join("round");
+        std::os::unix::fs::symlink(&round, &round).unwrap();
+        let nowhere = LoginFile::new(&round, "a").read();
+        assert!(matches!(nowhere, Err(StoreError::Io { .. })), "{nowhere:?}");
+
         fs::remove_file(file.path()).unwrap();
         fs::create_dir(file.path()).unwrap();
-        assert_eq!(unusable(&file), "is not a file");
+        // Not `Unusable`: signing in again doesn't mend it.
+        match file.read() {
+            Err(StoreError::Io { error, .. }) => assert_eq!(error.kind(), ErrorKind::IsADirectory),
+            other => panic!("{other:?}"),
+        }
         fs::remove_dir(file.path()).unwrap();
 
         let made = std::process::Command::new("mkfifo")
@@ -623,7 +642,8 @@ mod tests {
         vast.account.name = Some("x".repeat(MAX_FILE as usize));
         save(&file, &login("rt-2")).await;
         let locked = file.lock(NOW).await.unwrap();
-        assert!(locked.reserve().unwrap().commit(&vast).is_err());
+        let refused = locked.reserve().unwrap().commit(&vast);
+        assert!(matches!(refused, Err(StoreError::Io { .. })), "{refused:?}");
         assert_eq!(file.read().unwrap(), Some(login("rt-2")));
     }
 
@@ -685,7 +705,8 @@ mod tests {
         assert!(!is_ours(&fs::metadata(roots).unwrap()));
         let before = mode(roots);
         match make_private(roots) {
-            Err(StoreError::Unusable { why, .. }) => assert!(why.contains("another user")),
+            // Not `Unusable`: signing in again doesn't mend it.
+            Err(err @ StoreError::Io { .. }) => assert!(err.to_string().contains("another user")),
             other => panic!("{other:?}"),
         }
         assert_eq!(mode(roots), before);

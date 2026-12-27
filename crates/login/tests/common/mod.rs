@@ -78,6 +78,8 @@ pub struct World {
     pub subject: String,
     pub expires_in: u64,
     pub no_rotation: bool,
+    /// How long a revocation takes to be answered.
+    pub slow: Duration,
     /// As Keycloak: revoking one refresh token ends every sign-in.
     pub revokes_all: bool,
     pub faults: VecDeque<Fault>,
@@ -422,6 +424,8 @@ fn refresh(issuer: &Issuer, form: &Form) -> Result<Value, &'static str> {
 
 async fn revoke(State(issuer): State<Issuer>, headers: HeaderMap, body: String) -> Response {
     let form = issuer.log("/revoke", &headers, &body);
+    let slow = issuer.world().slow;
+    tokio::time::sleep(slow).await;
     let mut world = issuer.world();
     if let Some(found) = form.get("token").and_then(|t| world.refresh.get(t)) {
         let sign_in = found.sign_in;

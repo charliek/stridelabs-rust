@@ -390,7 +390,10 @@ async fn the_device_grant() {
 
         let refused = begin_device(&http(), &cli_config()).await.unwrap();
         browser.answer_device(&refused, "deny").await;
-        assert!(matches!(refused.wait().await, Err(DeviceError::Denied)));
+        assert!(matches!(
+            refused.wait().await,
+            Err(DeviceError::Denied { .. })
+        ));
 
         // What this client may ask for with a browser, and not with a code.
         let more = format!("{} profile", required("CLI_SCOPE"));

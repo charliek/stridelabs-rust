@@ -47,10 +47,12 @@ pub enum CallbackError {
     #[error("no sign-in arrived within {} minutes", .0.as_secs() / 60)]
     Timeout(Duration),
     /// The person said no, or the provider did: they may have no access to
-    /// this app. The provider's code for both is `access_denied`. The browser's
-    /// page shows its sentence about it, if it sent one.
+    /// this app. The provider's code for both is `access_denied`, so its own
+    /// sentence may be all that tells them apart. `description` is that, as in
+    /// [`Authorization`](Self::Authorization); the browser's page shows it.
     #[error("the sign-in was declined, or this account may not use the app")]
-    Denied,
+    #[non_exhaustive]
+    Denied { description: Option<Secret> },
     /// Another OAuth error. `description` is the provider's own sentence,
     /// cleaned for a terminal; whether to repeat it is the app's choice.
     #[error("the sign-in was not completed: {error}")]
@@ -173,6 +175,25 @@ impl SignedIn {
     /// [`Session`](crate::cli::Session) for a token instead.
     pub fn access_token(&self) -> &Secret {
         &self.access_token
+    }
+
+    /// One that no provider gave, for an app's own tests: its tokens are
+    /// `test-access-token` and `test-refresh-token`, and its provider has no
+    /// way to be told that it ends
+    /// ([`NotRevoked::NoEndpoint`](crate::cli::NotRevoked::NoEndpoint)). It
+    /// asks nobody anything.
+    #[cfg(feature = "test-support")]
+    pub fn for_test(config: ClientConfig, account: Account) -> Self {
+        Self {
+            document: Document::bare(config.issuer()),
+            account,
+            config,
+            access_token: Secret::new("test-access-token"),
+            asked_at: unix_now(),
+            expires_in: Some(Duration::from_secs(900)),
+            refresh_token: Secret::new("test-refresh-token"),
+            fate: Fate::default(),
+        }
     }
 
     /// From a token answer, once its ID token has been read. `asked` says
@@ -374,7 +395,11 @@ pub(crate) fn received(expected: &Expected, query: &str) -> Option<Result<Secret
     Some(match expected.read(query) {
         Redirect::NotOurs => return None,
         Redirect::OtherIssuer => Err(CallbackError::OtherIssuer),
-        Redirect::Error { error, .. } if error == "access_denied" => Err(CallbackError::Denied),
+        Redirect::Error { error, description } if error == "access_denied" => {
+            Err(CallbackError::Denied {
+                description: sentence(description),
+            })
+        }
         Redirect::Error { error, description } => Err(CallbackError::Authorization {
             error: error_code(&error).into(),
             description: sentence(description),
@@ -382,15 +407,6 @@ pub(crate) fn received(expected: &Expected, query: &str) -> Option<Result<Secret
         Redirect::NoCode => Err(CallbackError::MissingCode),
         Redirect::Code(code) => Ok(code),
     })
-}
-
-/// Why it was denied, in the provider's words: they are for the person at the
-/// browser. [`CallbackError::Denied`] has no place for them.
-pub(crate) fn why_denied(expected: &Expected, query: &str) -> Option<Secret> {
-    match expected.read(query) {
-        Redirect::Error { description, .. } => sentence(description),
-        _ => None,
-    }
 }
 
 fn sentence(description: Option<String>) -> Option<Secret> {

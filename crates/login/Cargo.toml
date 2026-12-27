@@ -19,6 +19,9 @@ cli = ["_flow", "dep:rustix", "dep:tracing"]
 # stridelabs-auth's `Verifier`), and cookies. aws-lc-rs signs the cookies: the
 # crypto backend stridelabs-auth already brings, so no crate joins the graph.
 web = ["_flow", "dep:aws-lc-rs", "dep:http", "dep:stridelabs-auth"]
+# `SignedIn::for_test`, for the tests of an app that has `cli`. A dev-dependency's
+# feature, never a shipped one.
+test-support = []
 # What the two share. Not one to turn on by itself.
 _flow = ["dep:reqwest", "dep:serde", "dep:serde_json", "dep:sha2", "dep:thiserror", "dep:tokio", "dep:url"]
 

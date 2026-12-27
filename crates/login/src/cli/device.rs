@@ -55,9 +55,11 @@ pub enum DeviceError {
     #[error("the provider's code cannot be used: {0}")]
     Prompt(&'static str),
     /// The person said no, or the provider did: they may have no access to
-    /// this app. The provider's code for both is `access_denied`.
+    /// this app. The provider's code for both is `access_denied`. Its sentence
+    /// is not kept: it answers a request that held a secret, and can quote it.
     #[error("the sign-in was declined, or this account may not use the app")]
-    Denied,
+    #[non_exhaustive]
+    Denied {},
     #[error("the code expired before it was used")]
     Expired,
     #[error("the sign-in was not completed: {0}")]
@@ -261,7 +263,7 @@ impl Pace {
         match err.oauth_error() {
             Some("authorization_pending") => Ok(Self::new(self.least)),
             Some("slow_down") => Ok(Self::new(self.least + SLOWER)),
-            Some("access_denied") => Err(DeviceError::Denied),
+            Some("access_denied") => Err(DeviceError::Denied {}),
             Some("expired_token") => Err(DeviceError::Expired),
             None if err.is_transient() => Ok(Self {
                 now: self.now.max((self.now * 2).min(BACK_OFF)),

@@ -57,7 +57,7 @@ async fn a_code_typed_elsewhere_signs_in() {
 async fn how_it_ends_without_a_sign_in() {
     type Is = fn(&DeviceError) -> bool;
     let cases: [(&str, Is); 4] = [
-        ("access_denied", |e| matches!(e, DeviceError::Denied)),
+        ("access_denied", |e| matches!(e, DeviceError::Denied { .. })),
         ("expired_token", |e| matches!(e, DeviceError::Expired)),
         ("invalid_grant", |e| matches!(e, DeviceError::Refused(_))),
         ("unauthorized_client", |e| {

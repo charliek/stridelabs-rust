@@ -102,6 +102,25 @@ impl Document {
         Ok(())
     }
 
+    /// Of a provider that names itself and offers nothing.
+    #[cfg(all(feature = "cli", feature = "test-support"))]
+    pub fn bare(issuer: &str) -> Self {
+        let bare = serde_json::json!({ "issuer": issuer });
+        serde_json::from_value(bare).expect("all else is optional")
+    }
+
+    /// A server holds a document for an hour, so one that is broken anywhere is
+    /// no document: it is asked for again soon.
+    #[cfg(feature = "web")]
+    pub fn whole(self) -> Result<Self, DiscoveryError> {
+        match &self.userinfo_endpoint {
+            Some(odd) if !odd.is_string() => Err(DiscoveryError::Body(
+                "its userinfo_endpoint is no text".into(),
+            )),
+            _ => Ok(self),
+        }
+    }
+
     /// An endpoint as a URL, if the document has it. It must be https, or
     /// http on this machine when the issuer is that too.
     fn endpoint(

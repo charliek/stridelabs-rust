@@ -227,7 +227,8 @@ jobs:
             stridelabs-login: \
             stridelabs-login:cli \
             stridelabs-login:web \
-            stridelabs-login:cli,web; do
+            stridelabs-login:cli,web \
+            stridelabs-login:cli,test-support; do
             crate="${entry%%:*}"
             features="${entry#*:}"
             echo "::group::$crate [${features:-core}]"

@@ -2,7 +2,38 @@
 
 use std::time::Duration;
 
+use url::{Host, Url};
+
 use crate::config::{self, ConfigError};
+use crate::text::prose;
+
+/// Whether the names of this machine are one place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalNames {
+    /// They are not: every scheme, host and port is a server of its own.
+    Distinct,
+    /// They are: `localhost`, `127.0.0.0/8` and `::1`, on any port and with
+    /// either scheme. For an app whose server people run on their own machine,
+    /// where the browser may use another name or port than the command line.
+    One,
+}
+
+/// Why a token isn't asked for.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum ResourceError {
+    /// None was named, or an empty one. The provider would then choose for
+    /// itself what the token is good for: refuse, or name one at the address
+    /// the person typed.
+    #[error("no resource was named")]
+    NotNamed,
+    /// It is not at the server, or no address at all. Cleaned for a terminal,
+    /// since it is the server's word.
+    #[error("the resource {resource} is not at this server")]
+    Elsewhere { resource: String },
+    #[error(transparent)]
+    Malformed(#[from] ConfigError),
+}
 
 /// The client's registration as the app knows it. Every value is the
 /// consumer's policy; the crate only checks that each is well formed.
@@ -48,6 +79,38 @@ impl ClientConfig {
         config::resource(&resource)?;
         self.resource = Some(resource);
         Ok(self)
+    }
+
+    /// [`with_resource`](Self::with_resource), for a `resource` that a server
+    /// named: only one at `server`, the address the person chose. A hostile
+    /// server could otherwise have a token issued for another one, and be
+    /// handed it.
+    ///
+    /// Scheme, host and port are compared, and not the path: two apps under
+    /// one address are not told apart. Only an `http` or `https` address is at
+    /// a server.
+    pub fn with_resource_at(
+        self,
+        server: &str,
+        resource: Option<&str>,
+        local: LocalNames,
+    ) -> Result<Self, ResourceError> {
+        let named = resource.filter(|named| !named.is_empty());
+        let named = named.ok_or(ResourceError::NotNamed)?;
+        let one_place = match (Url::parse(named), Url::parse(server)) {
+            // A `blob:` URL has the origin of the one inside it.
+            (Ok(named), Ok(server)) if is_web(&named) && is_web(&server) => {
+                named.origin() == server.origin()
+                    || (local == LocalNames::One && is_local(&named) && is_local(&server))
+            }
+            _ => false,
+        };
+        if !one_place {
+            return Err(ResourceError::Elsewhere {
+                resource: prose(named),
+            });
+        }
+        Ok(self.with_resource(named)?)
     }
 
     /// Have the provider ask for the password again unless it was given
@@ -96,9 +159,96 @@ impl ClientConfig {
     }
 }
 
+fn is_web(url: &Url) -> bool {
+    matches!(url.scheme(), "http" | "https")
+}
+
+fn is_local(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Domain(name)) => name == "localhost",
+        Some(Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn at(server: &str, named: &str, local: LocalNames) -> Result<String, ResourceError> {
+        let config = ClientConfig::new("https://auth.example", "app", "openid").unwrap();
+        let config = config.with_resource_at(server, Some(named), local)?;
+        Ok(config.resource().unwrap().to_owned())
+    }
+
+    #[test]
+    fn a_server_may_only_ask_for_its_own_token() {
+        use LocalNames::{Distinct, One};
+        for local in [Distinct, One] {
+            for own in ["https://a.example/api", "https://A.example:443/"] {
+                assert_eq!(at("https://a.example", own, local), Ok(own.into()));
+            }
+            for other in [
+                "https://b.example/api",
+                "http://a.example/api",
+                "https://a.example:8443/api",
+                "https://a.example.evil.example/api",
+                "https://a.example@evil.example/api",
+                "http://127.0.0.1/api",
+                "blob:https://a.example/api",
+                "ftp://a.example/api",
+                "urn:api",
+                "api",
+            ] {
+                let said = at("https://a.example", other, local).unwrap_err();
+                let resource = other.into();
+                assert_eq!(said, ResourceError::Elsewhere { resource });
+            }
+            // An address of nowhere is not even its own.
+            assert!(at("urn:api", "urn:api", local).is_err());
+            assert_eq!(
+                at("https://a.example", "https://a.example/#x", local),
+                Err(ResourceError::Malformed(ConfigError::Resource))
+            );
+            assert_eq!(
+                at("https://a.example", "", local),
+                Err(ResourceError::NotNamed)
+            );
+        }
+        let config = ClientConfig::new("https://auth.example", "app", "openid").unwrap();
+        let none = config.with_resource_at("https://a.example", None, Distinct);
+        assert_eq!(none, Err(ResourceError::NotNamed));
+    }
+
+    #[test]
+    fn the_names_of_this_machine_are_one_place_if_the_app_says_so() {
+        use LocalNames::{Distinct, One};
+        for (server, named) in [
+            ("http://127.0.0.1:8116", "http://localhost:8116/api"),
+            ("http://[::1]:8116", "http://localhost:5181/api"),
+            ("http://localhost:1", "https://127.8.8.8:2/api"),
+        ] {
+            assert_eq!(at(server, named, One), Ok(named.into()));
+            assert!(at(server, named, Distinct).is_err(), "{server} {named}");
+        }
+        for elsewhere in [
+            "http://localhost.evil.example/api",
+            "http://10.0.0.1:8116/api",
+            "ftp://127.0.0.1:8116/api",
+            "https://a.example/api",
+        ] {
+            assert!(at("http://127.0.0.1:8116", elsewhere, One).is_err());
+        }
+    }
+
+    #[test]
+    fn a_servers_word_is_cleaned_before_it_is_printed() {
+        let evil = "https://evil.example/\u{1b}[2J";
+        let said = at("https://a.example", evil, LocalNames::One).unwrap_err();
+        let said = said.to_string();
+        assert!(said.contains("evil.example") && !said.contains('\u{1b}'));
+    }
 
     #[test]
     fn an_issuer_is_kept_exactly_and_may_have_a_path() {

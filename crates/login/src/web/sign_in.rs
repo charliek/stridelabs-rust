@@ -380,6 +380,7 @@ impl WebSignIn {
             }
         }
         let fetched = fetch(&self.http, &self.client.issuer, DEADLINE).await;
+        let fetched = fetched.and_then(Document::whole);
         let fetched = fetched.and_then(|document| Ok((document.jwks()?.to_string(), document)));
         let (keys_at, document) = fetched.inspect_err(|err| {
             known.failed = Some((tokio::time::Instant::now(), err.clone()));

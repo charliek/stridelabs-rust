@@ -14,7 +14,10 @@ use std::time::{Duration, SystemTime};
 use cli::{file, on_disk, session, signed_in, stored};
 use common::{Fault, Issuer, CLIENT, RESOURCE};
 use serde_json::json;
-use stridelabs_login::cli::{ClientConfig, Clock, NotRevoked, Replaced, SessionError, StoreError};
+use stridelabs_login::cli::{
+    ClientConfig, Clock, Credential, NotKept, NotRevoked, Replaced, SessionError, StoreError,
+};
+use stridelabs_login::Secret;
 
 /// More than the refresh waits for: it is due, and the token still works.
 const DUE: u64 = 30;
@@ -540,6 +543,177 @@ async fn an_app_learns_what_became_of_one_that_was_not_stored() {
         assert_eq!(issuer.world().count("/revoke"), revoked + told);
         assert_eq!(on_disk(dir.path(), "refresh_token"), kept);
     }
+}
+
+/// What the person and the app's server said is the caller's; what becomes of
+/// the sign-in is decided here.
+#[tokio::test]
+async fn a_sign_in_that_was_agreed_to_is_kept_and_another_given_up() {
+    let issuer = Issuer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let session = stored(&issuer, dir.path(), 900).await;
+    let first = on_disk(dir.path(), "refresh_token");
+    let revoke = |_: &ClientConfig| Replaced::Revoke;
+
+    let next = signed_in(&issuer).await;
+    let no = session.settle(next, revoke, Err::<(), _>("a no")).await;
+    let Err(NotKept::Refused {
+        why, not_revoked, ..
+    }) = no
+    else {
+        panic!("{no:?}");
+    };
+    assert_eq!((why, not_revoked), ("a no", None));
+    let revoked = issuer.world().last("/revoke").1["token"].clone();
+    assert!(revoked != first && !issuer.world().is_alive(&revoked));
+    assert_eq!(on_disk(dir.path(), "refresh_token"), first);
+    assert!(issuer.world().is_alive(&first));
+
+    let next = signed_in(&issuer).await;
+    let yes = session.settle(next, revoke, Ok::<_, ()>("ada")).await;
+    let yes = yes.unwrap();
+    assert_eq!(yes.answer, "ada");
+    assert_eq!(yes.adopted.replaced.unwrap().account.subject, "u-ada");
+    assert_eq!(yes.adopted.not_revoked, None);
+    assert!(!issuer.world().is_alive(&first));
+    let second = on_disk(dir.path(), "refresh_token");
+    assert!(issuer.world().is_alive(&second));
+
+    let next = signed_in(&issuer).await;
+    read_only(dir.path(), true);
+    let failed = session.settle(next, revoke, Ok::<_, ()>("ada")).await;
+    read_only(dir.path(), false);
+    assert!(matches!(failed, Err(NotKept::NotStored(_))));
+    assert_eq!(on_disk(dir.path(), "refresh_token"), second);
+}
+
+/// At Keycloak, ending a sign-in that was refused would end the person's other
+/// ones: the app is asked about it, by its own provider, and it is let be.
+#[tokio::test]
+async fn a_refused_sign_in_is_left_where_ending_it_would_end_others() {
+    let (all, one) = (Issuer::start().await, Issuer::start().await);
+    all.world().revokes_all = true;
+    let dir = tempfile::tempdir().unwrap();
+    let session = stored(&all, dir.path(), 900).await;
+    let kept = on_disk(dir.path(), "refresh_token");
+    let ending = |made: &ClientConfig| match made.issuer() == all.url {
+        true => Replaced::Leave,
+        false => Replaced::Revoke,
+    };
+
+    let next = signed_in(&all).await;
+    let no = session.settle(next, ending, Err::<(), _>("a no")).await;
+    let Err(NotKept::Refused { not_revoked, .. }) = no else {
+        panic!("{no:?}");
+    };
+    assert_eq!(not_revoked, Some(NotRevoked::Left));
+    assert_eq!(all.world().count("/revoke"), 0);
+    assert!(all.world().is_alive(&kept));
+
+    // Not by the provider of the login that stays.
+    let next = signed_in(&one).await;
+    let no = session.settle(next, ending, Err::<(), _>("a no")).await;
+    assert!(matches!(
+        no,
+        Err(NotKept::Refused {
+            not_revoked: None,
+            ..
+        })
+    ));
+    assert_eq!(one.world().count("/revoke"), 1);
+    assert_eq!(all.world().count("/revoke"), 0);
+}
+
+/// One limit for all of it, before the ten seconds that the revocation has.
+#[tokio::test]
+async fn a_provider_that_is_down_does_not_hold_up_a_sign_in() {
+    let issuer = Issuer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let session = stored(&issuer, dir.path(), 900).await;
+    let old = on_disk(dir.path(), "refresh_token");
+    let next = signed_in(&issuer).await;
+    issuer.world().slow = Duration::from_secs(60);
+    let ending = |_: &ClientConfig| {
+        // The app can say so now: they are signed in, and nobody is kept waiting.
+        assert_ne!(on_disk(dir.path(), "refresh_token"), old);
+        let lock = fs::File::open(file(dir.path()).path().with_extension("lock"));
+        lock.unwrap().try_lock().unwrap();
+        Replaced::Revoke
+    };
+    // Only once nothing is on its way: a paused clock runs on to the next
+    // timer while the network is waited for.
+    let asked = async {
+        while issuer.world().count("/revoke") == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::pause();
+    };
+    let (done, ()) = tokio::join!(session.adopt_with(next, ending), asked);
+    let done = done.unwrap();
+    let late = NotRevoked::Failed("the provider took too long".into());
+    assert_eq!(done.not_revoked, Some(late));
+    assert_eq!(done.replaced.unwrap().account.subject, "u-ada");
+}
+
+#[tokio::test]
+async fn a_request_has_two_tokens_at_the_most() {
+    let issuer = Issuer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let credential = Credential::stored(session(dir.path()));
+    let nobody = credential.request().next().await;
+    assert!(matches!(nobody, Err(SessionError::NotSignedIn)));
+
+    let _ = stored(&issuer, dir.path(), 900).await;
+    assert!(credential.session().unwrap().login().unwrap().is_some());
+    let mut tokens = credential.request();
+    let first = tokens.next().await.unwrap().unwrap();
+    assert_eq!(first.expose(), on_disk(dir.path(), "access_token"));
+    let second = tokens.next().await.unwrap().unwrap();
+    assert_ne!(first, second);
+    assert_eq!(second.expose(), on_disk(dir.path(), "access_token"));
+    assert!(tokens.next().await.unwrap().is_none());
+    assert_eq!(issuer.world().grants("refresh_token"), 1);
+
+    // When there is no second, there is no third either.
+    let mut tokens = credential.request();
+    tokens.next().await.unwrap().unwrap();
+    let ended = Fault::Answer(400, json!({ "error": "invalid_grant" }));
+    issuer.world().faults.push_back(ended);
+    assert!(matches!(tokens.next().await, Err(SessionError::Ended)));
+    assert!(tokens.next().await.unwrap().is_none());
+
+    let given = Credential::given(Secret::new("from-the-environment")).unwrap();
+    assert!(given.session().is_none());
+    for _ in 0..2 {
+        let mut tokens = given.request();
+        let token = tokens.next().await.unwrap().unwrap();
+        assert_eq!(token.expose(), "from-the-environment");
+        assert!(tokens.next().await.unwrap().is_none());
+    }
+}
+
+/// For an app's own tests of what it says and does with one.
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn a_sign_in_can_be_made_for_a_test() {
+    use stridelabs_login::cli::{Account, SignedIn};
+    let made = || {
+        let config = ClientConfig::new("https://auth.example", CLIENT, "openid").unwrap();
+        let account = Account {
+            subject: "u-ada".into(),
+            email: None,
+            name: None,
+        };
+        SignedIn::for_test(config, account)
+    };
+    assert_eq!(made().access_token().expose(), "test-access-token");
+    let dir = tempfile::tempdir().unwrap();
+    let session = session(dir.path());
+    let discarded = session.discard(made()).await;
+    assert_eq!(discarded, Err(NotRevoked::NoEndpoint));
+    session.adopt(made(), Replaced::Revoke).await.unwrap();
+    let token = session.access_token().await.unwrap();
+    assert_eq!(token.expose(), "test-access-token");
 }
 
 #[tokio::test]
