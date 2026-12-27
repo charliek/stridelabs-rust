@@ -48,6 +48,27 @@ turns the algorithm on.
 later; jsonwebtoken already brought it, so no crate joins the graph.
 `client-assertion` still gates `AssertionSigner`.
 
+### stridelabs-login: a wait for a code can be stopped
+
+Additive (feature `cli`).
+
+- **`PendingDevice::wait_or_stop(stop)`** is `wait` until `stop` is ready, when the
+  person presses Ctrl-C, say. A question on its way is heard out. When an answer was
+  lost, which may have held the tokens, the provider is asked once more; what comes
+  is ended if `ClientConfig::with_ending` says `Revoke`. Without that nothing more is
+  asked, since it could begin a sign-in that can't be ended.
+- `DeviceError::Stopped`, and `DeviceError::not_revoked()`: why a sign-in lives on at
+  the provider, or may.
+- `DeviceError::AnswerLost`: an answer was lost, which may have held the tokens, and
+  the code is of no more use. `helps()` says `SigningIn`. It was `Refused` with
+  `invalid_grant`, `Expired`, or whatever else ended the wait. Where the provider
+  didn't settle it, `not_revoked` says so, and a warning is logged.
+
+**What each app changes.** Nothing to compile. Then `wait_or_stop` in place of `wait`,
+with a future that listens for Ctrl-C, and a line to the person where
+`DeviceError::not_revoked` is something. The README says what to mind at the question
+that follows.
+
 ### stridelabs-login: what its apps found before the first tag
 
 For apps that pin a commit since the crate was merged (feature `cli`). The login

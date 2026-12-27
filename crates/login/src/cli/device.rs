@@ -7,20 +7,24 @@
 //! Show the address and the code, and never open the address.
 
 use std::fmt;
+use std::future::{ready, Future, Ready};
+use std::pin::pin;
 use std::time::Duration;
 
 use serde::Deserialize;
-use tokio::time::Instant;
+use tokio::time::{timeout, Instant};
+use url::Url;
 
 use super::clock::unix_now;
 use super::id_token::Asked;
-use super::sign_in::{SignInError, SignedIn};
+use super::session::{NotRevoked, Replaced, ENDING};
+use super::sign_in::{give_up, SignInError, SignedIn};
 use super::ClientConfig;
 use crate::discovery::{fetch, Document, Rule};
-use crate::http::{form, provider_url, send, DEADLINE};
+use crate::http::{form, provider_url, send, TransportError, DEADLINE};
 use crate::pkce::challenge;
 use crate::text::is_token_text;
-use crate::token::{self, refusal, TokenError};
+use crate::token::{self, refusal, TokenError, Tokens};
 use crate::{random_token, Secret};
 
 const GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
@@ -62,10 +66,42 @@ pub enum DeviceError {
     Denied {},
     #[error("the code expired before it was used")]
     Expired,
+    /// An answer of the provider's was lost, and it may have held the tokens.
+    /// The code is good only once, and of no more use. Sign in again.
+    #[error("an answer of the provider's was lost, and the code can't be used any more")]
+    #[non_exhaustive]
+    AnswerLost {
+        /// Why a sign-in may live on at the provider. `None` when it said that
+        /// the code had been used: asked for it twice, one like slauth ends
+        /// what it was used for, as RFC 6749 (4.1.2) wants of every code.
+        not_revoked: Option<NotRevoked>,
+    },
+    /// The app stopped the wait ([`PendingDevice::wait_or_stop`]).
+    #[error("the sign-in was stopped")]
+    #[non_exhaustive]
+    Stopped {
+        /// Why a sign-in lives on at the provider, or may. `None` when none
+        /// does, or as in [`AnswerLost`](Self::AnswerLost).
+        not_revoked: Option<NotRevoked>,
+    },
     #[error("the sign-in was not completed: {0}")]
     Refused(TokenError),
     #[error(transparent)]
     SignIn(#[from] SignInError),
+}
+
+impl DeviceError {
+    /// Why a sign-in lives on at the provider, or may: the app says so, as
+    /// nobody holds it. `None` when none does.
+    pub fn not_revoked(&self) -> Option<&NotRevoked> {
+        match self {
+            Self::AnswerLost { not_revoked } | Self::Stopped { not_revoked } => {
+                not_revoked.as_ref()
+            }
+            Self::SignIn(why) => why.not_revoked(),
+            _ => None,
+        }
+    }
 }
 
 /// A sign-in that waits for a person to type its code into a browser. Its
@@ -194,28 +230,52 @@ impl PendingDevice {
     /// Wait until the person has approved it, asking the provider no more
     /// often than it wants, and a last time just before the code ends if that
     /// leaves time for it.
-    /// Dropping this gives the sign-in up.
+    ///
+    /// Don't drop it to stop: an answer on its way, or one that was lost, can
+    /// hold a sign-in, which then lives on at the provider with nobody told.
+    /// [`wait_or_stop`](Self::wait_or_stop) is for that.
     pub async fn wait(self) -> Result<SignedIn, DeviceError> {
+        self.wait_or_stop(std::future::pending()).await
+    }
+
+    /// [`wait`](Self::wait), until `stop` is ready: when the person presses
+    /// Ctrl-C, say. What the provider may have begun by then is ended if
+    /// [`ClientConfig::with_ending`] says so, and the wait ends in
+    /// [`DeviceError::Stopped`], which tells what may live on there.
+    ///
+    /// That takes a moment: a question on its way is heard out, and when an
+    /// answer was lost, the provider is asked once more. One that is down gets
+    /// 8 seconds for that, and 8 more to end what came. A stop that comes just
+    /// after the tokens waits until it is known whose they are.
+    pub async fn wait_or_stop(
+        self,
+        stop: impl Future<Output = ()>,
+    ) -> Result<SignedIn, DeviceError> {
         let endpoint = self.document.token(Rule::OnTheIssuersOrigin);
         let endpoint = endpoint.map_err(SignInError::from)?;
-        let form = [
-            ("grant_type", GRANT),
-            ("device_code", self.device_code.expose()),
-            ("client_id", self.config.client_id()),
-            ("code_verifier", self.verifier.expose()),
-        ];
+        let mut stop = pin!(stop);
         let mut pace = Pace::new(self.interval);
+        let mut lost = false;
         loop {
             let left = self.expires_in();
-            tokio::time::sleep(pace.pause(left).min(left)).await;
+            tokio::select! {
+                biased;
+                () = &mut stop => return Err(self.stopped(&endpoint, lost, None::<Ready<_>>).await),
+                () = tokio::time::sleep(pace.pause(left).min(left)) => {}
+            }
             if self.expires_in().is_zero() {
-                return Err(DeviceError::Expired);
+                return Err(ended(DeviceError::Expired, lost, lost));
             }
             let now = unix_now();
-            let request = self.http.post(endpoint.clone());
-            // The whole deadline, past the code's end too: an answer that is
-            // cut off can hold a sign-in, and then nobody holds that.
-            match token::request(request, &endpoint, &form, DEADLINE).await {
+            let mut asked = pin!(self.ask(&endpoint));
+            let answer = tokio::select! {
+                biased;
+                answer = &mut asked => answer,
+                () = &mut stop => {
+                    return Err(self.stopped(&endpoint, lost, Some(asked)).await);
+                }
+            };
+            match answer {
                 Ok(tokens) => {
                     let asked = Asked {
                         config: &self.config,
@@ -223,14 +283,129 @@ impl PendingDevice {
                         max_age: None,
                         now,
                     };
-                    let signed_in =
-                        SignedIn::from_tokens(&self.http, tokens, self.document, &asked);
-                    return Ok(signed_in.await?);
+                    let document = self.document.clone();
+                    let signed_in = SignedIn::from_tokens(&self.http, tokens, document, &asked);
+                    let signed_in = signed_in.await?;
+                    // That took a moment too, and nobody would hear of a stop
+                    // that came in it.
+                    tokio::select! {
+                        biased;
+                        () = &mut stop => {}
+                        () = ready(()) => return Ok(signed_in),
+                    }
+                    let not_revoked = self.give_up(&signed_in.refresh_token).await;
+                    signed_in.leave();
+                    return Err(DeviceError::Stopped { not_revoked });
                 }
-                Err(err) => pace = pace.after(err)?,
+                Err(err) => {
+                    let was_lost = lost;
+                    lost = self.lost_after(lost, &err);
+                    pace = pace.after(err).map_err(|why| ended(why, was_lost, lost))?;
+                }
             }
         }
     }
+
+    async fn ask(&self, endpoint: &Url) -> Result<Tokens, TokenError> {
+        let form = [
+            ("grant_type", GRANT),
+            ("device_code", self.device_code.expose()),
+            ("client_id", self.config.client_id()),
+            ("code_verifier", self.verifier.expose()),
+        ];
+        // The whole deadline, past the code's end too: an answer that is cut
+        // off can hold a sign-in, and then nobody holds that.
+        token::request(self.http.post(endpoint.clone()), endpoint, &form, DEADLINE).await
+    }
+
+    /// Whether an answer that may have held the tokens is lost, once `err` has
+    /// come; `lost` says it of the ones before.
+    fn lost_after(&self, lost: bool, err: &TokenError) -> bool {
+        match err.oauth_error() {
+            // The code was not used, so nothing was begun with it. `slow_down`
+            // doesn't say so: it can come while the lost one is still at work.
+            Some("authorization_pending" | "access_denied") => false,
+            // It was, and a provider should then end what it began (RFC 6749,
+            // 4.1.2, of any code). slauth does; none says whether it did. Once
+            // the code has expired it may only have forgotten it.
+            Some("invalid_grant") if !self.expires_in().is_zero() => false,
+            Some(_) => lost,
+            // This one never got there.
+            None if matches!(err, TokenError::Transport(TransportError::Connect(_))) => lost,
+            None => lost || err.is_transient(),
+        }
+    }
+
+    /// Give up the wait. `open` is the question that is on its way.
+    async fn stopped(
+        &self,
+        endpoint: &Url,
+        mut lost: bool,
+        open: Option<impl Future<Output = Result<Tokens, TokenError>>>,
+    ) -> DeviceError {
+        let last = async {
+            if let Some(open) = open {
+                match open.await {
+                    Ok(tokens) => return Some(tokens),
+                    Err(err) => lost = self.lost_after(lost, &err),
+                }
+            }
+            // At once, whatever the pace: no later question is slowed by it.
+            // Only when an answer was lost, and what comes may be ended: this
+            // can also begin the sign-in that it asks about.
+            let may_end = self.config.ending() == Some(Replaced::Revoke);
+            if lost && may_end && !self.expires_in().is_zero() {
+                match self.ask(endpoint).await {
+                    Ok(tokens) => return Some(tokens),
+                    Err(err) => lost = self.lost_after(lost, &err),
+                }
+            }
+            None
+        };
+        let not_revoked = match timeout(ENDING, last).await {
+            Ok(Some(tokens)) => match &tokens.refresh_token {
+                Some(token) => self.give_up(token).await,
+                None => None,
+            },
+            Ok(None) => lost.then(|| may_live_on("stopped")),
+            Err(_) => Some(may_live_on("stopped, and the provider took too long")),
+        };
+        DeviceError::Stopped { not_revoked }
+    }
+
+    async fn give_up(&self, refresh_token: &Secret) -> Option<NotRevoked> {
+        give_up(
+            &self.http,
+            &self.document,
+            &self.config,
+            Some(refresh_token),
+        )
+        .await
+    }
+}
+
+/// How the wait ended. `was_lost`: an answer had been lost before the last one
+/// came. `lost`: and that one didn't settle it, which matters more than what
+/// it says.
+fn ended(why: DeviceError, was_lost: bool, lost: bool) -> DeviceError {
+    let used_up = |why: &DeviceError| match why {
+        DeviceError::Refused(err) => err.oauth_error() == Some("invalid_grant"),
+        _ => false,
+    };
+    if lost {
+        let not_revoked = Some(may_live_on(&why.to_string()));
+        DeviceError::AnswerLost { not_revoked }
+    } else if was_lost && used_up(&why) {
+        DeviceError::AnswerLost { not_revoked: None }
+    } else {
+        why
+    }
+}
+
+/// An answer was lost, and nothing has told since what was in it.
+fn may_live_on(end: &str) -> NotRevoked {
+    tracing::warn!("a sign-in may live on at the provider, as an answer was lost: {end}");
+    NotRevoked::Failed("the answer that may have held it was lost".into())
 }
 
 /// A provider can let a client have less with a code than with a browser, and
@@ -290,7 +465,6 @@ impl Pace {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::TransportError;
 
     const fn secs(seconds: u64) -> Duration {
         Duration::from_secs(seconds)

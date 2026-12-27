@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use axum::body::Body;
 use axum::extract::{RawQuery, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -15,9 +16,11 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
+use futures_util::stream;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use stridelabs_auth::test_support::TestKey;
+use tokio::sync::Notify;
 use url::{form_urlencoded, Url};
 
 pub const CLIENT: &str = "app-cli";
@@ -31,8 +34,12 @@ type Form = HashMap<String, String>;
 pub enum Fault {
     /// Do the work, then send half an answer.
     Truncate,
+    /// Do the work, then break the connection off half-way through the answer.
+    Drop,
     /// Do the work, then answer only after this long.
     Hold(Duration),
+    /// Do the work, then answer once this is notified.
+    Gate(Arc<Notify>),
     /// Do nothing, and answer this.
     Answer(u16, Value),
     /// Send the caller to another address.
@@ -55,7 +62,8 @@ struct Code {
 
 struct Device {
     challenge: Option<String>,
-    redeemed: bool,
+    /// The sign-in it was used for.
+    redeemed: Option<usize>,
 }
 
 #[derive(Default)]
@@ -87,6 +95,8 @@ pub struct World {
     pub pending_polls: usize,
     /// Every request: its path, its form, and its Authorization header.
     pub requests: Vec<(String, Form, Option<String>)>,
+    /// When the last of them came.
+    pub asked_at: Option<Instant>,
     issued: usize,
     codes: HashMap<String, Code>,
     refresh: HashMap<String, Refresh>,
@@ -121,6 +131,12 @@ impl World {
             .is_some_and(|r| r.spent.is_none() && !self.dead.contains(&r.sign_in))
     }
 
+    /// How many sign-ins the provider has that were not ended.
+    pub fn living(&self) -> usize {
+        let sign_ins = 1..=self.sign_ins;
+        sign_ins.filter(|s| !self.dead.contains(s)).count()
+    }
+
     fn new_refresh(&mut self, sign_in: usize) -> String {
         self.issued += 1;
         let token = format!("rt-canary-{}", self.issued);
@@ -151,14 +167,33 @@ impl Issuer {
     /// Pause the clock once `path` has been asked for, and not before: a paused
     /// clock runs on to the next timer while the network is waited for.
     pub async fn pause_at(&self, path: &str) {
+        self.pause_after(path, 0).await;
+    }
+
+    /// The same, once it has been asked for more often than `before`.
+    async fn pause_after(&self, path: &str, before: usize) {
         let asked = async {
-            while self.world().count(path) == 0 {
+            while self.world().count(path) <= before {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         };
         let asked = tokio::time::timeout(Duration::from_secs(30), asked).await;
         asked.unwrap_or_else(|_| panic!("nobody asked for {path}"));
         tokio::time::pause();
+    }
+
+    /// Lose every answer from now on, the first with the tokens in it. Beside
+    /// a wait for a code: once that has asked, a paused clock runs on to the
+    /// code's end, and no answer that it is too quick for is a found one.
+    pub async fn lose_every_answer(&self) {
+        let away = || Fault::Answer(503, json!({}));
+        let faults = std::iter::once(Fault::Drop).chain((0..100).map(|_| away()));
+        let before = {
+            let mut world = self.world();
+            world.faults.extend(faults);
+            world.count("/token")
+        };
+        self.pause_after("/token", before).await;
     }
 
     pub async fn start() -> Issuer {
@@ -205,7 +240,10 @@ impl Issuer {
         let auth = headers.get(header::AUTHORIZATION);
         let auth = auth.map(|value| value.to_str().unwrap().to_owned());
         let request = (path.to_owned(), form.clone(), auth);
-        self.world().requests.push(request);
+        let mut world = self.world();
+        world.requests.push(request);
+        world.asked_at = Some(Instant::now());
+        drop(world);
         form
     }
 
@@ -365,6 +403,16 @@ async fn token(State(issuer): State<Issuer>, headers: HeaderMap, body: String) -
             let whole = answer.to_string();
             whole[..whole.len() / 2].to_owned().into_response()
         }
+        Some(Fault::Drop) => {
+            let whole = answer.to_string();
+            let half = whole[..whole.len() / 2].to_owned();
+            let broken = Err(std::io::Error::other("dropped"));
+            Body::from_stream(stream::iter([Ok(half), broken])).into_response()
+        }
+        Some(Fault::Gate(gate)) => {
+            gate.notified().await;
+            Json(answer).into_response()
+        }
         Some(Fault::Hold(time)) => {
             tokio::time::sleep(time).await;
             Json(answer).into_response()
@@ -457,7 +505,7 @@ async fn device(State(issuer): State<Issuer>, headers: HeaderMap, body: String) 
     let code = format!("device-canary-{}", world.issued);
     let device = Device {
         challenge: form.get("code_challenge").cloned(),
-        redeemed: false,
+        redeemed: None,
     };
     world.devices.insert(code.clone(), device);
     let mut answer = json!({
@@ -486,12 +534,21 @@ async fn poll(issuer: &Issuer, form: &Form) -> Result<Value, &'static str> {
     let code = form.get("device_code").ok_or("invalid_request")?;
     let found = world.devices.get_mut(code).ok_or("invalid_grant")?;
     let verified = form.get("code_verifier").map(|v| challenge(v)) == found.challenge;
-    if !verified || std::mem::replace(&mut found.redeemed, true) {
+    if !verified {
+        return Err("invalid_grant");
+    }
+    // As slauth: a code that is used twice ends what it was used for.
+    if let Some(sign_in) = found.redeemed {
+        world.end(sign_in);
         return Err("invalid_grant");
     }
     let subject = world.subject.clone();
     drop(world);
-    Ok(signed_in(issuer, &subject, None))
+    let tokens = signed_in(issuer, &subject, None);
+    let mut world = issuer.world();
+    let sign_in = world.sign_ins;
+    world.devices.get_mut(code).unwrap().redeemed = Some(sign_in);
+    Ok(tokens)
 }
 
 async fn jwks(State(issuer): State<Issuer>, headers: HeaderMap) -> Response {

@@ -88,14 +88,15 @@ leaving for the other address at all.
 
 ```rust,no_run
 use stridelabs_login::cli::{
-    begin_device, sign_in, Account, ClientConfig, Credential, DeviceError, ListenerOptions,
+    begin_device, sign_in, Account, ClientConfig, Credential, ListenerOptions,
     LocalNames, LoginFile, NotKept, NotRevoked, Pages, Place, Replaced, Session, SignInError,
     SignedIn, SystemOpener, Way, Wishes,
 };
 # use stridelabs_login::Secret;
-# fn confirmed(_: &Account) -> bool { true }
+# async fn confirmed(_: &Account) -> bool { true }
 # fn whoami(_: &Secret) -> Result<String, String> { Ok("Ada".into()) }
 # fn send(_: &Secret) -> u16 { 200 }
+# async fn ctrl_c() { if tokio::signal::ctrl_c().await.is_err() { std::future::pending().await } }
 # async fn paste(_: &reqwest::Client, _: &ClientConfig)
 # -> Result<SignedIn, SignInError> { Err(SignInError::NoRefreshToken) }
 
@@ -134,12 +135,14 @@ let signed_in = loop {
             let done = async {
                 let pending = begin_device(&http, &config).await?;
                 eprintln!("Open {} and type {}", pending.verification_uri(), pending.user_code());
-                pending.wait().await
+                pending.wait_or_stop(ctrl_c()).await
             };
             match done.await {
                 Ok(done) => break done,
-                Err(DeviceError::SignIn(why)) => return Err(failed(why).into()),
-                Err(why) => why.instead(&place)?.ok_or(why)?,
+                Err(why) => {
+                    lives_on(why.not_revoked());
+                    why.instead(&place)?.ok_or(why)?
+                }
             }
         }
         // `begin_pasted`, and a question until the address is the right one
@@ -147,7 +150,12 @@ let signed_in = loop {
     };
 };
 // Is it the right account, and does the app's own server take it?
-let agreed = match wishes.yes || confirmed(&signed_in.account) {
+let yes = wishes.yes
+    || tokio::select! {
+        yes = confirmed(&signed_in.account) => yes, // asked on a thread of its own
+        () = ctrl_c() => false,
+    };
+let agreed = match yes {
     true => whoami(signed_in.access_token()),
     false => Err("the sign-in was not kept".into()),
 };
@@ -221,6 +229,15 @@ if let Some(out) = session.sign_out().await? {
   never holds it, so say beforehand what becomes of it: `with_ending`, with the
   answer that `ending` gives for this provider. `SignInError::not_revoked` tells
   why it lives on, if it does. Without `with_ending` it always does.
+- **Ctrl-C while a code is waited for** goes through `wait_or_stop`: it takes any
+  future, and only listening for the signal is the app's. An answer that was lost
+  can have held a sign-in, which would live on with nobody told; so the provider is
+  asked once more, and what comes is ended, if `with_ending` says so.
+  `DeviceError::not_revoked` tells what may be left. Nothing is asked when no answer
+  is missing. Two things about `tokio::signal::ctrl_c`: once it has been listened to,
+  Ctrl-C no longer ends the program by itself, so listen at the question after it
+  too, and take it there for a "no", as above; and if it returns an error, wait for
+  ever instead of stopping.
 - **What helps against an error** is `helps()`: signing in, waiting, telling
   whoever runs the app, or none of these. The exit code and the words are the
   app's.

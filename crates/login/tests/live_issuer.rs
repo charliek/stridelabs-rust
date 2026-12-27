@@ -25,16 +25,21 @@
 //! `the_device_grant` waits for a person: run it by its name, with
 //! `--nocapture`, against a slauth that has the grant. With
 //! `STRIDELABS_TEST_FORMS` it is its own person: leave `--skip device` out.
+//! `the_device_grant_when_the_answer_is_lost` is only for the reference server.
 
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
+use axum::body::Body;
+use axum::extract::{Request, State};
+use axum::response::{IntoResponse, Response};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use reqwest::header::{COOKIE, LOCATION, ORIGIN, SET_COOKIE};
+use futures_util::stream;
+use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, COOKIE, LOCATION, ORIGIN, SET_COOKIE};
 use reqwest::redirect::Policy;
 use reqwest::Method;
 use serde_json::{json, Value};
@@ -414,4 +419,121 @@ async fn the_device_grant() {
     again.access_token().await.unwrap();
     let out = again.sign_out().await.unwrap().unwrap();
     assert!(out.not_revoked.is_none(), "{:?}", out.not_revoked);
+}
+
+/// A proxy that lets everything through but the first answer that holds
+/// tokens: it breaks off half-way through that one, and keeps its refresh token.
+#[derive(Clone, Default)]
+struct Lossy {
+    kept: Arc<Mutex<Option<String>>>,
+}
+
+impl Lossy {
+    /// A client that asks through it.
+    async fn client(&self) -> reqwest::Client {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new()
+            .fallback(Self::pass)
+            .with_state(self.clone());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().redirect(Policy::none());
+        let proxy = reqwest::Proxy::http(address).unwrap();
+        client.proxy(proxy).build().unwrap()
+    }
+
+    async fn pass(State(lossy): State<Self>, asked: Request) -> Response {
+        let (parts, body) = asked.into_parts();
+        // Nowhere else, whatever the crate asks for.
+        let issuer = required("ISSUER");
+        let url = parts.uri.to_string();
+        assert!(url.starts_with(&format!("{issuer}/")));
+        let body = axum::body::to_bytes(body, 1 << 20).await.unwrap();
+        let mut request = http().request(parts.method, url).body(body);
+        for name in [CONTENT_TYPE, ACCEPT, AUTHORIZATION] {
+            if let Some(value) = parts.headers.get(&name) {
+                request = request.header(name, value);
+            }
+        }
+        let said = answer(request).await;
+        let status = said.status();
+        let body = said.bytes().await.unwrap();
+        let held: Value = serde_json::from_slice(&body).unwrap_or_default();
+        if let (Some(token), None) = (held["refresh_token"].as_str(), lossy.token()) {
+            *lossy.kept.lock().unwrap() = Some(token.to_owned());
+            let broken = Err(std::io::Error::other("dropped"));
+            let half = stream::iter([Ok(body.slice(..body.len() / 2)), broken]);
+            return Body::from_stream(half).into_response();
+        }
+        (status, body).into_response()
+    }
+
+    fn token(&self) -> Option<String> {
+        self.kept.lock().unwrap().clone()
+    }
+
+    /// When that answer has been lost.
+    async fn has_lost(&self) {
+        while self.token().is_none() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// A form for the client's own endpoint there. Never print the answer.
+    async fn ask(&self, endpoint: &str, pairs: &[(&str, &str)]) -> (u16, Value) {
+        let form = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(pairs)
+            .append_pair("client_id", &required("CLI_CLIENT"))
+            .finish();
+        let request = http()
+            .post(format!("{}/oauth2/{endpoint}", required("ISSUER")))
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded");
+        let said = answer(request.body(form)).await;
+        (said.status().as_u16(), json_of(said).await)
+    }
+
+    /// Whether the sign-in in it lived on: its refresh token still works. It is
+    /// ended then.
+    async fn lived_on(&self) -> bool {
+        let token = self.token().unwrap();
+        let pairs = [("grant_type", "refresh_token"), ("refresh_token", &token)];
+        let (status, said) = self.ask("token", &pairs).await;
+        if status == 400 && said["error"] == "invalid_grant" {
+            return false;
+        }
+        assert_eq!(status, 200, "neither good nor over");
+        let next = said["refresh_token"].as_str().unwrap();
+        let (status, _) = self.ask("revoke", &[("token", next)]).await;
+        assert_eq!(status, 200, "not ended");
+        true
+    }
+}
+
+/// The reference server only: it is its own person.
+#[tokio::test]
+#[ignore = "needs a live issuer"]
+async fn the_device_grant_when_the_answer_is_lost() {
+    assert!(has_forms(), "STRIDELABS_TEST_FORMS is not set");
+    let mut browser = Browser::signed_in().await;
+    let config = cli_config().with_ending(Replaced::Revoke);
+
+    // Stopped after that: nothing is left.
+    let lossy = Lossy::default();
+    let pending = begin_device(&lossy.client().await, &config).await.unwrap();
+    browser.answer_device(&pending, "approve").await;
+    let stopped = pending.wait_or_stop(lossy.has_lost()).await.unwrap_err();
+    assert!(matches!(stopped, DeviceError::Stopped { .. }));
+    assert_eq!(stopped.not_revoked(), None);
+    assert!(!lossy.lived_on().await);
+
+    // Only dropped, it would have lived on.
+    let lossy = Lossy::default();
+    let pending = begin_device(&lossy.client().await, &config).await.unwrap();
+    browser.answer_device(&pending, "approve").await;
+    tokio::select! {
+        biased; // before it can ask again
+        () = lossy.has_lost() => {}
+        ended = pending.wait() => panic!("{ended:?}"),
+    }
+    assert!(lossy.lived_on().await);
 }

@@ -241,7 +241,7 @@ impl SignedIn {
             Ok(account) => account,
             Err(doubt) => {
                 let refresh_token = tokens.refresh_token.as_ref();
-                let not_revoked = refuse(http, &document, asked.config, refresh_token).await;
+                let not_revoked = give_up(http, &document, asked.config, refresh_token).await;
                 return Err(match doubt {
                     Doubt::OldPassword => SignInError::PasswordTooOld { not_revoked },
                     Doubt::Other(why) => SignInError::IdToken { why, not_revoked },
@@ -288,8 +288,8 @@ impl SignedIn {
     }
 }
 
-/// Give up a sign-in that no [`SignedIn`] is made of; or why it lives on.
-async fn refuse(
+/// Give up a sign-in that the app never holds; or why it lives on.
+pub(super) async fn give_up(
     http: &reqwest::Client,
     document: &Document,
     config: &ClientConfig,
@@ -305,7 +305,7 @@ async fn refuse(
         Some(Replaced::Leave) => return Some(NotRevoked::Left),
         None => NotRevoked::Left,
     };
-    tracing::warn!("a refused sign-in lives on at the provider: {not_revoked}");
+    tracing::warn!("a sign-in that nobody holds lives on at the provider: {not_revoked}");
     Some(not_revoked)
 }
 

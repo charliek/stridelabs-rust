@@ -55,6 +55,8 @@ aws-lc-rs = { workspace = true, optional = true }
 [dev-dependencies]
 # The fake issuer (tests/common) is an axum app on a loopback port.
 axum = { workspace = true }
+# An answer that breaks off half-way.
+futures-util = { workspace = true }
 stridelabs-auth = { workspace = true, features = ["client-assertion", "test-support"] }
 tempfile = "3"
 tokio = { workspace = true, features = ["test-util"] }
