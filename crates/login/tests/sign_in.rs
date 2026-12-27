@@ -153,6 +153,91 @@ async fn how_the_browser_comes_back_decides() {
     }
 }
 
+/// "No" is said by the person, and also by a provider that has no place for
+/// them in this app: its sentence is on the page they are looking at.
+#[tokio::test]
+async fn a_denial_says_why_in_the_browser() {
+    let issuer = Issuer::start().await;
+    let why = "No access to <this>\u{1b} application.";
+    issuer.world().redirect = vec![
+        ("error", Some("access_denied".into())),
+        ("error_description", Some(why.into())),
+    ];
+    let (page, shown) = tokio::sync::oneshot::channel();
+    let (browser, page) = (issuer.clone(), std::sync::Mutex::new(Some(page)));
+    let opener = move |url: &str| {
+        let (browser, url) = (browser.clone(), url.to_owned());
+        let page = page.lock().unwrap().take().unwrap();
+        tokio::spawn(async move {
+            let back = browser.browse(&url).await;
+            let answer = client().get(back).send().await.unwrap();
+            page.send(answer.text().await.unwrap()).unwrap();
+        });
+        Ok(())
+    };
+    let options = ListenerOptions::new(Pages::new("App"));
+    let denied = sign_in(&client(), &config(&issuer), &opener, &options).await;
+    let denied = denied.unwrap_err();
+    assert!(matches!(
+        denied,
+        SignInError::Callback(CallbackError::Denied)
+    ));
+    assert!(denied.to_string().contains("may not use the app"));
+    assert!(!format!("{denied} {denied:?}").contains("No access"));
+    let shown = shown.await.unwrap();
+    assert!(shown.contains("No access to &lt;this&gt; application. (access_denied)"));
+}
+
+/// An ID token may leave the email and the name to userinfo, and then the
+/// question whose account it is could be answered by nobody.
+#[tokio::test]
+async fn an_account_with_no_name_is_asked_about() {
+    let issuer = Issuer::start().await;
+    issuer.world().claims = json!({ "email": null, "name": null });
+    let ada = json!({ "sub": "u-ada", "email": "ada@example.test", "name": "A\u{1b}da" });
+    issuer.world().userinfo = ada.clone();
+    let account = signed_in(&issuer).await.account;
+    assert_eq!(account.email.as_deref(), Some("ada@example.test"));
+    assert_eq!(account.name.as_deref(), Some("Ada"), "cleaned");
+    let asked = issuer.world().last("/userinfo").2.clone().unwrap();
+    assert!(asked.starts_with("Bearer at-canary"));
+
+    // Whatever goes wrong with it, they are signed in.
+    for (userinfo, document) in [
+        (
+            json!({ "sub": "u-bob", "email": "bob@example.test" }),
+            json!({}),
+        ),
+        (json!({ "email": "ada@example.test" }), json!({})),
+        (json!({ "status": 503 }), json!({})),
+        (ada.clone(), json!({ "userinfo_endpoint": null })),
+        (
+            ada.clone(),
+            json!({ "userinfo_endpoint": "https://evil.example/u" }),
+        ),
+        (ada.clone(), json!({ "userinfo_endpoint": 7 })),
+    ] {
+        issuer.world().userinfo = userinfo.clone();
+        issuer.world().document = document.clone();
+        let account = signed_in(&issuer).await.account;
+        assert_eq!(account.subject, "u-ada");
+        let named = account.email.or(account.name);
+        assert_eq!(named, None, "{userinfo} {document}");
+    }
+
+    // Not asked for what the app didn't want, or already has.
+    issuer.world().document = json!({});
+    issuer.world().userinfo = ada;
+    let before = issuer.world().count("/userinfo");
+    let no_names = ClientConfig::new(&issuer.url, common::CLIENT, "openid").unwrap();
+    let bare = browser_sign_in(&issuer, &no_names).await.unwrap().account;
+    assert_eq!(bare.email.or(bare.name), None);
+    issuer.world().claims = json!({ "email": null });
+    let named = signed_in(&issuer).await.account;
+    assert_eq!(named.name.as_deref(), Some("Ada Example"));
+    assert_eq!(issuer.world().count("/userinfo"), before);
+}
+
 #[tokio::test]
 async fn a_browser_that_never_comes_back_is_not_waited_for() {
     let issuer = Issuer::start().await;

@@ -48,6 +48,37 @@ turns the algorithm on.
 later; jsonwebtoken already brought it, so no crate joins the graph.
 `client-assertion` still gates `AssertionSigner`.
 
+### stridelabs-login: what its first two command lines found
+
+For apps that pin a commit since the crate was merged. **No type or function
+changed its shape, and neither did the login file.**
+
+Added:
+
+- `Session::adopt_with` gives back `Adopted`: whose login was replaced, and why
+  it lives on at the provider if it does (`NotAdopted` when the new one could
+  not be stored). The app decides between `Revoke` and `Leave` by the login that
+  is really replaced. `NotRevoked::Left` says that it chose `Leave`.
+- `SignedIn::leave` gives a sign-in up on purpose where ending one ends others.
+  One that is dropped, neither kept nor ended, logs a warning.
+
+Changed:
+
+- `SystemOpener` watches the browser's starter for up to a second, and fails
+  when that does: a machine with no browser set up no longer waits in silence.
+- `begin_device` answers `ClientNotAllowed` to `invalid_scope` too. A code is
+  asked about a last time just before it ends, never sooner than the provider
+  wants, and as often as before once a provider that was away is back.
+- `Denied` reads "the sign-in was declined, or this account may not use the
+  app": a provider says `access_denied` for both. The page in the browser shows
+  the provider's own sentence.
+- An account whose ID token has neither email nor name gets them from the
+  userinfo endpoint, when the scope asks for either (feature `cli`).
+- "Could not connect to" names the port, when the address does.
+- A client id may hold spaces (RFC 6749, appendix A.1).
+- `WebSignIn` remembers a failed discovery for 5 seconds, so an outage is not
+  asked about by every request in turn.
+
 ### A new crate, stridelabs-login: signing in with OpenID Connect
 
 For the apps whose command lines and servers sign people in through slauth, or

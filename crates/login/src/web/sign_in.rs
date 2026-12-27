@@ -14,15 +14,20 @@ use tokio::time::timeout;
 use super::client::{Proof, WebClient};
 use crate::audience::Audience;
 use crate::discovery::{fetch, DiscoveryError, Document, Rule};
-use crate::http::{send, TransportError, DEADLINE};
+use crate::http::{TransportError, DEADLINE};
 use crate::pkce::challenge;
 use crate::redirect::{Expected, Redirect};
 use crate::text::error_code;
 use crate::token::{self, TokenError, Tokens};
-use crate::{random_token, Secret};
+use crate::{random_token, userinfo, Secret};
 
 /// How long a discovery document is used for.
 const DISCOVERY_LIFE: Duration = Duration::from_secs(60 * 60);
+
+/// How long a discovery that failed answers for the next ones: a provider
+/// that is away is then not asked by everybody in turn, each waiting for the
+/// one before. Short, so that signing in works again soon after it does.
+const FAILURE_LIFE: Duration = Duration::from_secs(5);
 
 /// Why a sign-in did not happen. For the app's log: no token, code or text of
 /// the provider's is in it. What to tell the person is the app's choice, by
@@ -43,8 +48,9 @@ pub enum WebError {
     /// 9207).
     #[error("the callback came from another issuer")]
     OtherIssuer,
-    /// The person said no.
-    #[error("the sign-in was declined")]
+    /// The person said no, or the provider did: they may have no access to
+    /// this app. The provider's code for both is `access_denied`.
+    #[error("the sign-in was declined, or this account may not use the app")]
     Denied,
     /// The provider sent the browser back with this OAuth error.
     #[error("the provider refused the sign-in: {0}")]
@@ -184,7 +190,13 @@ pub struct WebSignedIn {
 pub struct WebSignIn {
     client: WebClient,
     http: reqwest::Client,
-    found: Mutex<Option<Found>>,
+    known: Mutex<Known>,
+}
+
+#[derive(Default)]
+struct Known {
+    found: Option<Found>,
+    failed: Option<(tokio::time::Instant, DiscoveryError)>,
 }
 
 #[derive(Clone)]
@@ -208,7 +220,7 @@ impl WebSignIn {
         Self {
             client,
             http,
-            found: Mutex::new(None),
+            known: Mutex::default(),
         }
     }
 
@@ -350,22 +362,30 @@ impl WebSignIn {
     }
 
     /// The provider's document and keys, fetched when there are none or they
-    /// are an hour old: by one request, while the others wait for it. One that
-    /// is given up lets the next one fetch.
+    /// are an hour old: by one request, while the others wait for it and take
+    /// its result, a failure too. One that is given up lets the next one fetch.
     async fn provider(&self) -> Result<Found, WebError> {
-        let Ok(mut known) = timeout(DEADLINE, self.found.lock()).await else {
+        let Ok(mut known) = timeout(DEADLINE, self.known.lock()).await else {
             let late = TransportError::TimedOut(self.client.issuer.clone());
             return Err(DiscoveryError::Transport(late).into());
         };
-        if let Some(found) = &*known {
+        if let Some(found) = &known.found {
             if found.at.elapsed() < DISCOVERY_LIFE {
                 return Ok(found.clone());
             }
         }
-        let document = fetch(&self.http, &self.client.issuer, DEADLINE).await?;
-        let keys_at = document.jwks()?.to_string();
+        if let Some((at, err)) = &known.failed {
+            if at.elapsed() < FAILURE_LIFE {
+                return Err(err.clone().into());
+            }
+        }
+        let fetched = fetch(&self.http, &self.client.issuer, DEADLINE).await;
+        let fetched = fetched.and_then(|document| Ok((document.jwks()?.to_string(), document)));
+        let (keys_at, document) = fetched.inspect_err(|err| {
+            known.failed = Some((tokio::time::Instant::now(), err.clone()));
+        })?;
         // The keys already held are kept, unless they have moved.
-        let verifier = match known.take() {
+        let verifier = match known.found.take() {
             Some(old) if old.keys_at == keys_at => old.verifier,
             _ => Arc::new(self.verifier(&keys_at)),
         };
@@ -375,7 +395,7 @@ impl WebSignIn {
             verifier,
             keys_at,
         };
-        *known = Some(found.clone());
+        known.found = Some(found.clone());
         Ok(found)
     }
 
@@ -447,33 +467,14 @@ impl WebSignIn {
         tokens: &Tokens,
         subject: &str,
     ) -> Result<Option<Profile>, WebError> {
-        #[derive(Deserialize)]
-        struct Userinfo {
-            sub: String,
-            #[serde(flatten)]
-            profile: Profile,
-        }
-        let Some(endpoint) = document.userinfo()? else {
+        let Some(endpoint) = document.userinfo(Rule::AsSecureAsTheIssuer)? else {
             return Ok(None);
         };
-        let request = self.http.get(endpoint.clone());
-        let request = request.bearer_auth(tokens.access_token.expose());
-        let failed = |why: String, transient| WebError::Userinfo { why, transient };
-        let answer = send(request, &endpoint, DEADLINE).await;
-        let answer = answer.map_err(|err| {
-            let transient = !matches!(err, TransportError::Redirected(_));
-            failed(err.to_string(), transient)
-        })?;
-        if !answer.is_success() {
-            let refused = answer.challenges || answer.status == 401;
-            return Err(failed(format!("HTTP {}", answer.status), !refused));
-        }
-        let info: Userinfo = answer.json().map_err(|why| failed(why, true))?;
-        // OpenID Connect Core, 5.3.2: another person's answer is not used.
-        if info.sub != subject {
-            return Err(failed("it is about somebody else".into(), false));
-        }
-        Ok(Some(info.profile))
+        let said = userinfo::fetch(&self.http, &endpoint, &tokens.access_token, subject);
+        said.await.map(Some).map_err(|failed| WebError::Userinfo {
+            why: failed.why,
+            transient: failed.transient,
+        })
     }
 }
 

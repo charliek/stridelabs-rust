@@ -100,6 +100,16 @@ pub struct LoginDetails {
     pub access_token_expires_at: SystemTime,
 }
 
+impl LoginDetails {
+    fn of(login: StoredLogin) -> Self {
+        Self {
+            access_token_expires_at: from_unix(login.expires_at).expect("checked when read"),
+            account: login.account,
+            config: login.config,
+        }
+    }
+}
+
 /// What to do with the sign-in that a new one replaces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Replaced {
@@ -121,8 +131,32 @@ pub enum NotRevoked {
     NoEndpoint,
     #[error("the login file could not be read: {0}")]
     Unreadable(String),
+    /// The app chose [`Replaced::Leave`].
+    #[error("it was left to run out")]
+    Left,
     #[error("{0}")]
     Failed(String),
+}
+
+/// What storing a new sign-in did to the one it replaced.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct Adopted {
+    /// The login that was there; `None` when there was none, or none that
+    /// could be read.
+    pub replaced: Option<LoginDetails>,
+    /// Why that one lives on at the provider, when it does.
+    pub not_revoked: Option<NotRevoked>,
+}
+
+/// A new sign-in could not be stored. What was there before stays.
+#[derive(Debug, thiserror::Error)]
+#[error("the sign-in could not be stored: {why}")]
+#[non_exhaustive]
+pub struct NotAdopted {
+    pub why: StoreError,
+    /// Why the new sign-in lives on at the provider, when it does.
+    pub not_revoked: Option<NotRevoked>,
 }
 
 /// What signing out did.
@@ -163,12 +197,7 @@ impl Session {
     /// Whose login is stored, and what it is for; `None` when there is none.
     /// Reads the file and does nothing else.
     pub fn login(&self) -> Result<Option<LoginDetails>, StoreError> {
-        let login = self.file.read()?;
-        Ok(login.map(|login| LoginDetails {
-            access_token_expires_at: from_unix(login.expires_at).expect("checked when read"),
-            account: login.account,
-            config: login.config,
-        }))
+        Ok(self.file.read()?.map(LoginDetails::of))
     }
 
     /// A usable access token: the stored one, or a new one when that is about
@@ -330,31 +359,71 @@ impl Session {
 
     /// Store a new sign-in in the place of the one there was, if any. If it
     /// can't be stored, it is revoked (but see [`Replaced::Leave`]).
+    ///
+    /// A sign-in that lives on at the provider is only logged here:
+    /// [`adopt_with`](Self::adopt_with) says so to the app.
     pub async fn adopt(&self, signed_in: SignedIn, replaced: Replaced) -> Result<(), SessionError> {
-        let previous = match self.store(&signed_in).await {
-            Ok(previous) => previous,
-            Err(err) => {
-                if replaced == Replaced::Revoke {
-                    if let Err(why) = self.discard(signed_in).await {
-                        tracing::warn!("a sign-in that was not stored was not revoked: {why}");
-                    }
-                }
-                return Err(err.into());
-            }
+        let (which, not_revoked, adopted) = match self.adopt_with(signed_in, |_| replaced).await {
+            Ok(done) => ("replaced", done.not_revoked, Ok(())),
+            Err(failed) => ("new", failed.not_revoked, Err(failed.why.into())),
         };
-        // With the lock released: nobody waits for this.
-        if let (Some(previous), Replaced::Revoke) = (previous, replaced) {
-            if let Err(why) = self.revoke_stored(&previous).await {
-                tracing::info!("the replaced sign-in was not revoked: {why}");
-            }
+        if let Some(why) = not_revoked.filter(|why| *why != NotRevoked::Left) {
+            tracing::warn!("the {which} sign-in was not revoked: {why}");
         }
-        Ok(())
+        adopted
     }
 
-    async fn store(&self, signed_in: &SignedIn) -> Result<Option<StoredLogin>, StoreError> {
+    /// [`adopt`](Self::adopt), for an app that tells the person what became of
+    /// the login before, or that has more than one provider.
+    ///
+    /// `ending` is asked how a sign-in made with that configuration may be
+    /// given up: the one that was replaced, which another process may have
+    /// stored a moment ago, or the new one when it could not be stored.
+    pub async fn adopt_with(
+        &self,
+        mut signed_in: SignedIn,
+        ending: impl Fn(&ClientConfig) -> Replaced,
+    ) -> Result<Adopted, NotAdopted> {
+        let before = match self.store(&signed_in).await {
+            Ok(before) => before,
+            Err(why) => {
+                let not_revoked = match ending(&signed_in.config) {
+                    Replaced::Revoke => self.discard(signed_in).await.err(),
+                    Replaced::Leave => {
+                        signed_in.leave();
+                        Some(NotRevoked::Left)
+                    }
+                };
+                return Err(NotAdopted { why, not_revoked });
+            }
+        };
+        signed_in.fate.decide();
+        // With the lock released: nobody waits for this.
+        let (replaced, not_revoked) = match before {
+            Ok(None) => (None, None),
+            Err(err) => (None, Some(NotRevoked::Unreadable(err.to_string()))),
+            Ok(Some(login)) => {
+                let not_revoked = match ending(&login.config) {
+                    Replaced::Revoke => self.revoke_stored(&login).await.err(),
+                    Replaced::Leave => Some(NotRevoked::Left),
+                };
+                (Some(LoginDetails::of(login)), not_revoked)
+            }
+        };
+        Ok(Adopted {
+            replaced,
+            not_revoked,
+        })
+    }
+
+    /// Store it, and give back what it replaced. One that can't be read is
+    /// replaced all the same.
+    async fn store(
+        &self,
+        signed_in: &SignedIn,
+    ) -> Result<Result<Option<StoredLogin>, StoreError>, StoreError> {
         let locked = self.file.lock(LOCK).await?;
-        // One that can't be read is replaced all the same.
-        let previous = locked.read().ok().flatten();
+        let before = locked.read();
         locked.reserve()?.commit(&StoredLogin {
             config: signed_in.config.clone(),
             account: signed_in.account.clone(),
@@ -362,14 +431,18 @@ impl Session {
             access_token: signed_in.access_token.clone(),
             refresh_token: signed_in.refresh_token.clone(),
         })?;
-        Ok(previous)
+        Ok(before)
     }
 
     /// Give up a sign-in that was never stored.
-    pub async fn discard(&self, signed_in: SignedIn) -> Result<(), NotRevoked> {
+    pub async fn discard(&self, mut signed_in: SignedIn) -> Result<(), NotRevoked> {
         let client_id = signed_in.config.client_id();
-        self.revoke(&signed_in.document, client_id, &signed_in.refresh_token)
-            .await
+        let ended = self
+            .revoke(&signed_in.document, client_id, &signed_in.refresh_token)
+            .await;
+        // Ended, or the caller is told that it isn't.
+        signed_in.fate.decide();
+        ended
     }
 
     /// Revoke the sign-in at the provider and forget it here, whether or not

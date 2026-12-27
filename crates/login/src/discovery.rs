@@ -49,8 +49,9 @@ pub(crate) struct Document {
     device_authorization_endpoint: Option<String>,
     #[cfg(feature = "web")]
     jwks_uri: Option<String>,
-    #[cfg(feature = "web")]
-    userinfo_endpoint: Option<String>,
+    /// Read as text only when it is asked for: a command line can do without
+    /// it, and must not lose a login over it.
+    userinfo_endpoint: Option<serde_json::Value>,
     #[cfg(feature = "web")]
     end_session_endpoint: Option<String>,
     #[cfg(feature = "web")]
@@ -177,13 +178,13 @@ impl Document {
         self.required("jwks_uri", &self.jwks_uri, Rule::AsSecureAsTheIssuer)
     }
 
-    #[cfg(feature = "web")]
-    pub fn userinfo(&self) -> Result<Option<Url>, DiscoveryError> {
-        self.endpoint(
-            "userinfo_endpoint",
-            &self.userinfo_endpoint,
-            Rule::AsSecureAsTheIssuer,
-        )
+    pub fn userinfo(&self, rule: Rule) -> Result<Option<Url>, DiscoveryError> {
+        let field = "userinfo_endpoint";
+        let Some(value) = &self.userinfo_endpoint else {
+            return Ok(None);
+        };
+        let text = value.as_str().ok_or(DiscoveryError::Endpoint { field })?;
+        self.endpoint(field, &Some(text.to_owned()), rule)
     }
 
     #[cfg(feature = "web")]

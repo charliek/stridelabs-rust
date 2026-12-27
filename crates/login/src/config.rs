@@ -12,7 +12,7 @@ use crate::text::is_token_text;
 pub enum ConfigError {
     #[error("issuer {0:?} must be an https URL (or http on this machine), with no query, fragment or user name")]
     Issuer(String),
-    #[error("a client id is printable ASCII without spaces")]
+    #[error("a client id is printable ASCII")]
     ClientId,
     #[error("the scope must include openid")]
     Scope,
@@ -40,7 +40,8 @@ pub(crate) fn issuer(issuer: &str) -> Result<(), ConfigError> {
 }
 
 pub(crate) fn client_id(client_id: &str) -> Result<(), ConfigError> {
-    if is_token_text(client_id) {
+    // The space too (RFC 6749, appendix A.1). It is only ever sent encoded.
+    if !client_id.is_empty() && client_id.bytes().all(|b| matches!(b, b' '..=b'~')) {
         Ok(())
     } else {
         Err(ConfigError::ClientId)

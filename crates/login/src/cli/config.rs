@@ -130,7 +130,10 @@ mod tests {
     fn ids_scope_and_resource_are_checked() {
         let new = |client: &str, scope: &str| ClientConfig::new("https://a.example", client, scope);
         assert_eq!(new("", "openid"), Err(ConfigError::ClientId));
-        assert_eq!(new("a b", "openid"), Err(ConfigError::ClientId));
+        assert!(new("a b", "openid").is_ok(), "RFC 6749, A.1");
+        for bad in ["a\nb", "a\u{7f}", "caf\u{e9}"] {
+            assert_eq!(new(bad, "openid"), Err(ConfigError::ClientId), "{bad:?}");
+        }
         for scope in ["", "email", "openid2", "openid\nemail openid"] {
             assert_eq!(new("app", scope), Err(ConfigError::Scope), "{scope}");
         }

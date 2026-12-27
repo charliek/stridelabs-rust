@@ -210,6 +210,35 @@ async fn many_at_once_ask_for_the_document_once() {
     assert!(issuer.world().count("/discovery") <= before + 1);
 }
 
+/// Each would wait for the one before, for up to ten seconds, only to ask the
+/// same again.
+#[tokio::test]
+async fn an_outage_is_asked_about_once_in_a_while() {
+    let issuer = Issuer::start().await;
+    issuer.world().document = json!({ "status": 503 });
+    let web = std::sync::Arc::new(sign_in_at(&issuer));
+    let all: Vec<_> = (0..8)
+        .map(|_| {
+            let web = web.clone();
+            tokio::spawn(async move { web.begin((), None).await.map(drop) })
+        })
+        .collect();
+    for begun in all {
+        let away = begun.await.unwrap().unwrap_err();
+        assert!(matches!(away, WebError::Discovery(_)) && away.is_transient());
+    }
+    assert_eq!(issuer.world().count("/discovery"), 1);
+
+    // And soon after it is back, signing in works.
+    issuer.world().document = json!({});
+    tokio::time::pause();
+    assert!(web.begin((), None).await.is_err());
+    tokio::time::advance(std::time::Duration::from_secs(5)).await;
+    tokio::time::resume();
+    web.begin((), None).await.unwrap();
+    assert_eq!(issuer.world().count("/discovery"), 2);
+}
+
 #[tokio::test]
 async fn an_id_token_that_is_not_this_sign_ins_is_refused() {
     for claims in [

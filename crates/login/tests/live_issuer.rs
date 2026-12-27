@@ -1,4 +1,5 @@
-//! Both halves against a live slauth of your own, over plain HTTP.
+//! Both halves against a live slauth of your own, or its reference server,
+//! over plain HTTP.
 //!
 //! Every test is `#[ignore]`d and **panics** when its variables are missing.
 //! Run them with
@@ -15,8 +16,15 @@
 //!   of a PKCS#8 PEM): a client that signs, such as the `sltemplate-web` of
 //!   slauth's fixtures.
 //!
+//! And one more, of its own:
+//!
+//! - `STRIDELABS_TEST_FORMS=1` for the reference server, whose pages are HTML
+//!   forms. Its seed needs a `/callback` for the native client, and
+//!   `device_scopes` that are all of `CLI_SCOPE` and not `profile`.
+//!
 //! `the_device_grant` waits for a person: run it by its name, with
-//! `--nocapture`, against a slauth that has the grant.
+//! `--nocapture`, against a slauth that has the grant. With
+//! `STRIDELABS_TEST_FORMS` it is its own person: leave `--skip device` out.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -33,8 +41,8 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use stridelabs_auth::AssertionSigner;
 use stridelabs_login::cli::{
-    begin_device, sign_in, ClientConfig, Clock, ListenerOptions, LoginFile, Pages, Replaced,
-    Session, SessionError,
+    begin_device, sign_in, ClientConfig, Clock, DeviceError, ListenerOptions, LoginFile, Pages,
+    PendingDevice, Replaced, Session, SessionError,
 };
 use stridelabs_login::web::{ClientAuth, WebClient, WebSignIn};
 use url::Url;
@@ -66,6 +74,17 @@ async fn answer(request: reqwest::RequestBuilder) -> reqwest::Response {
     sent.map_err(reqwest::Error::without_url).unwrap()
 }
 
+/// The reference server, whose pages a browser fills in.
+fn has_forms() -> bool {
+    std::env::var("STRIDELABS_TEST_FORMS").is_ok_and(|v| !v.is_empty())
+}
+
+/// What stands between the two, as many times as it does.
+fn between<'a>(text: &'a str, before: &'a str, after: &'a str) -> impl Iterator<Item = &'a str> {
+    let rest = text.split(before).skip(1);
+    rest.filter_map(move |rest| rest.split_once(after).map(|(found, _)| found))
+}
+
 async fn json_of(answer: reqwest::Response) -> Value {
     serde_json::from_slice(&answer.bytes().await.unwrap()).unwrap_or_default()
 }
@@ -91,17 +110,69 @@ impl Browser {
         }
         let cookies = BTreeMap::new();
         let mut browser = Self { issuer, cookies };
+        if has_forms() {
+            let who = [
+                ("identifier", &*required("EMAIL")),
+                ("password", &*required("PASSWORD")),
+            ];
+            let page = browser.issuer.join("/login").unwrap();
+            let page = browser.open(&page).await;
+            let answer = browser.fill_in(&page, &who).await;
+            assert!(answer.status().is_redirection(), "{}", answer.status());
+            return browser;
+        }
         let who = json!({ "email": required("EMAIL"), "password": required("PASSWORD") });
         browser.post("/api/v1/account/login", &who).await;
         browser
     }
 
     async fn send(&mut self, method: Method, url: &Url, body: String) -> reqwest::Response {
+        self.send_as("application/json", method, url, body).await
+    }
+
+    async fn open(&mut self, page: &Url) -> String {
+        let answer = self.send(Method::GET, page, String::new()).await;
+        assert!(answer.status().is_success(), "{}", answer.status());
+        String::from_utf8(answer.bytes().await.unwrap().into()).unwrap()
+    }
+
+    /// Send the page's form with these fields, and the hidden ones it has.
+    async fn fill_in(&mut self, page: &str, fields: &[(&str, &str)]) -> reqwest::Response {
+        let to = between(page, r#"<form method="post" action=""#, r#"""#).next();
+        let to = self.issuer.join(to.expect("a form")).unwrap();
+        let hidden = between(page, r#"<input type="hidden" name=""#, r#"">"#);
+        let hidden = hidden.map(|input| input.split_once(r#"" value=""#).unwrap());
+        let body = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(hidden)
+            .extend_pairs(fields)
+            .finish();
+        let kind = "application/x-www-form-urlencoded";
+        self.send_as(kind, Method::POST, &to, body).await
+    }
+
+    /// Type the code, and press this button.
+    async fn answer_device(&mut self, pending: &PendingDevice, decision: &str) {
+        let page = Url::parse(pending.verification_uri()).unwrap();
+        let page = self.open(&page).await;
+        let code = [("user_code", pending.user_code())];
+        let asked = self.fill_in(&page, &code).await.bytes().await.unwrap();
+        let asked = String::from_utf8(asked.into()).unwrap();
+        let done = self.fill_in(&asked, &[("decision", decision)]).await;
+        assert!(done.status().is_success(), "{}", done.status());
+    }
+
+    async fn send_as(
+        &mut self,
+        kind: &str,
+        method: Method,
+        url: &Url,
+        body: String,
+    ) -> reqwest::Response {
         assert_eq!(url.origin(), self.issuer.origin(), "led away");
         let request = http()
             .request(method, url.clone())
             .header(ORIGIN, self.issuer.origin().ascii_serialization())
-            .header("content-type", "application/json")
+            .header("content-type", kind)
             .body(body);
         let pairs = self.cookies.iter().map(|(n, v)| format!("{n}={v}"));
         let line = pairs.collect::<Vec<_>>().join("; ");
@@ -128,19 +199,26 @@ impl Browser {
         let back = at.query_pairs().find(|(name, _)| name == "redirect_uri");
         let back = Url::parse(&back.unwrap().1).unwrap();
         for _ in 0..12 {
-            let answer = self.send(Method::GET, &at, String::new()).await;
+            let mut answer = self.send(Method::GET, &at, String::new()).await;
+            // A consent that is still to be given: a page, not a redirect.
+            if has_forms() && at.path() == "/consent" && answer.status().is_success() {
+                let page = String::from_utf8(answer.bytes().await.unwrap().into()).unwrap();
+                answer = self.fill_in(&page, &[("decision", "allow")]).await;
+            }
             let status = answer.status();
             assert!(status.is_redirection(), "{}: {status}", at.path());
             at = at
                 .join(answer.headers()[LOCATION].to_str().unwrap())
                 .unwrap();
-            if at.path() == "/consent" {
+            if at.path() == "/consent" && !has_forms() {
                 let flow = at.query_pairs().find(|(name, _)| name == "flow");
                 let flow = json!({ "flow": flow.unwrap().1 });
                 let next = self.post("/api/v1/oauth/consent/accept", &flow).await;
                 at = Url::parse(next["redirect_to"].as_str().unwrap()).unwrap();
             }
-            assert_ne!(at.path(), "/login", "nobody is signed in");
+            // The reference server passes everybody through there.
+            let asked_again = at.path() == "/login" && !has_forms();
+            assert!(!asked_again, "nobody is signed in");
             if (at.origin(), at.path()) == (back.origin(), back.path()) {
                 return at;
             }
@@ -285,7 +363,9 @@ async fn a_server_signs_a_browser_in() {
     let client = WebClient::new(issuer, client_id, required("WEB_REDIRECT"), "openid email")
         .unwrap()
         .with_auth(ClientAuth::Assertion(key))
-        .unwrap();
+        .unwrap()
+        // The reference server leaves the email out of the ID token.
+        .with_userinfo();
     let web = WebSignIn::new(client, http());
     let (address, pending) = web.begin((), None).await.unwrap();
     let back = Browser::signed_in().await.approve(address.expose()).await;
@@ -304,9 +384,26 @@ async fn a_server_signs_a_browser_in() {
 #[ignore = "waits for a person, at a slauth with the device grant"]
 async fn the_device_grant() {
     let pending = begin_device(&http(), &cli_config()).await.unwrap();
-    let (address, code) = (pending.verification_uri(), pending.user_code());
-    eprintln!("\nOpen {address} and type {code}\n");
+    if has_forms() {
+        let mut browser = Browser::signed_in().await;
+        browser.answer_device(&pending, "approve").await;
+
+        let refused = begin_device(&http(), &cli_config()).await.unwrap();
+        browser.answer_device(&refused, "deny").await;
+        assert!(matches!(refused.wait().await, Err(DeviceError::Denied)));
+
+        // What this client may ask for with a browser, and not with a code.
+        let more = format!("{} profile", required("CLI_SCOPE"));
+        let more = ClientConfig::new(required("ISSUER"), required("CLI_CLIENT"), more);
+        let more = more.unwrap().with_resource(required("CLI_RESOURCE"));
+        let more = begin_device(&http(), &more.unwrap()).await;
+        assert!(matches!(more, Err(DeviceError::ClientNotAllowed)));
+    } else {
+        let (address, code) = (pending.verification_uri(), pending.user_code());
+        eprintln!("\nOpen {address} and type {code}\n");
+    }
     let signed_in = pending.wait().await.unwrap();
+    assert_eq!(signed_in.account.email, Some(required("EMAIL")));
     let dir = tempfile::tempdir().unwrap();
     let session = session(dir.path());
     session.adopt(signed_in, Replaced::Revoke).await.unwrap();

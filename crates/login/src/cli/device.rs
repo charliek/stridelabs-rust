@@ -35,6 +35,9 @@ const SLOWER: Duration = Duration::from_secs(5);
 /// asked for more itself.
 const BACK_OFF: Duration = Duration::from_secs(60);
 
+/// The last time it is asked is this long before the code ends.
+const LAST: Duration = Duration::from_secs(1);
+
 /// The longest a code is waited for, whatever the provider says.
 const LONGEST: u64 = 60 * 60;
 
@@ -44,15 +47,16 @@ pub enum DeviceError {
     /// The provider has no device grant: sign in another way.
     #[error("the provider does not offer signing in with a code")]
     NotOffered,
-    /// The provider has it, and this client may not use it: sign in another
-    /// way.
+    /// The provider has it, and this client may not use it, or not for all of
+    /// its [`scope`](ClientConfig::scope): sign in another way.
     #[error("this client may not sign in with a code")]
     ClientNotAllowed,
     /// The provider's answer can't be shown to a person.
     #[error("the provider's code cannot be used: {0}")]
     Prompt(&'static str),
-    /// The person said no.
-    #[error("the sign-in was declined")]
+    /// The person said no, or the provider did: they may have no access to
+    /// this app. The provider's code for both is `access_denied`.
+    #[error("the sign-in was declined, or this account may not use the app")]
     Denied,
     #[error("the code expired before it was used")]
     Expired,
@@ -127,7 +131,13 @@ pub async fn begin_device(
     let answer = answer.map_err(|err| DeviceError::Refused(err.into()))?;
     if !answer.is_success() {
         return Err(match refusal(&answer) {
-            err if err.oauth_error() == Some("unauthorized_client") => {
+            // A provider can let a client have less with a code than with a
+            // browser: the other ways may still work.
+            err if matches!(
+                err.oauth_error(),
+                Some("unauthorized_client" | "invalid_scope")
+            ) =>
+            {
                 DeviceError::ClientNotAllowed
             }
             err => DeviceError::Refused(err),
@@ -191,7 +201,8 @@ impl PendingDevice {
     }
 
     /// Wait until the person has approved it, asking the provider no more
-    /// often than it wants. Dropping this gives the sign-in up.
+    /// often than it wants, and a last time just before the code ends.
+    /// Dropping this gives the sign-in up.
     pub async fn wait(self) -> Result<SignedIn, DeviceError> {
         let endpoint = self.document.token(Rule::OnTheIssuersOrigin);
         let endpoint = endpoint.map_err(SignInError::from)?;
@@ -201,16 +212,18 @@ impl PendingDevice {
             ("client_id", self.config.client_id()),
             ("code_verifier", self.verifier.expose()),
         ];
-        let mut interval = self.interval;
+        let mut pace = Pace::new(self.interval);
         loop {
-            tokio::time::sleep(interval.min(self.expires_in())).await;
             let left = self.expires_in();
-            if left.is_zero() {
+            tokio::time::sleep(pace.pause(left).min(left)).await;
+            if self.expires_in().is_zero() {
                 return Err(DeviceError::Expired);
             }
             let now = unix_now();
             let request = self.http.post(endpoint.clone());
-            match token::request(request, &endpoint, &form, DEADLINE.min(left)).await {
+            // The whole deadline, past the code's end too: an answer that is
+            // cut off can hold a sign-in, and then nobody holds that.
+            match token::request(request, &endpoint, &form, DEADLINE).await {
                 Ok(tokens) => {
                     let asked = Asked {
                         config: &self.config,
@@ -218,24 +231,56 @@ impl PendingDevice {
                         max_age: None,
                         now,
                     };
-                    return Ok(SignedIn::from_tokens(tokens, self.document, &asked)?);
+                    let signed_in =
+                        SignedIn::from_tokens(&self.http, tokens, self.document, &asked);
+                    return Ok(signed_in.await?);
                 }
-                Err(err) => interval = next(interval, err)?,
+                Err(err) => pace = pace.after(err)?,
             }
         }
     }
 }
 
-/// How long to wait before asking again, or how it ended (RFC 8628, 3.5).
-fn next(interval: Duration, err: TokenError) -> Result<Duration, DeviceError> {
-    match err.oauth_error() {
-        Some("authorization_pending") => Ok(interval),
-        Some("slow_down") => Ok(interval + SLOWER),
-        Some("access_denied") => Err(DeviceError::Denied),
-        Some("expired_token") => Err(DeviceError::Expired),
-        // Never sooner than the provider has asked for.
-        None if err.is_transient() => Ok(interval.max((interval * 2).min(BACK_OFF))),
-        _ => Err(DeviceError::Refused(err)),
+/// How often the provider is asked (RFC 8628, 3.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Pace {
+    /// What the provider wants at the least.
+    least: Duration,
+    /// What is kept to now: longer than that while the provider is away.
+    now: Duration,
+}
+
+impl Pace {
+    fn new(least: Duration) -> Self {
+        Self { least, now: least }
+    }
+
+    /// The pace after an answer that is no sign-in, or how it ended.
+    fn after(self, err: TokenError) -> Result<Self, DeviceError> {
+        match err.oauth_error() {
+            Some("authorization_pending") => Ok(Self::new(self.least)),
+            Some("slow_down") => Ok(Self::new(self.least + SLOWER)),
+            Some("access_denied") => Err(DeviceError::Denied),
+            Some("expired_token") => Err(DeviceError::Expired),
+            None if err.is_transient() => Ok(Self {
+                now: self.now.max((self.now * 2).min(BACK_OFF)),
+                ..self
+            }),
+            _ => Err(DeviceError::Refused(err)),
+        }
+    }
+
+    /// How long until it is asked again, with `left` until the code ends. The
+    /// last time is to be just before that, for an approval in the last
+    /// moments, and never sooner than the provider wants: so when there is no
+    /// room for one more in between, that one is left out.
+    fn pause(self, left: Duration) -> Duration {
+        let last = left.saturating_sub(LAST);
+        if self.now + self.least <= last {
+            self.now
+        } else {
+            self.least.max(last)
+        }
     }
 }
 
@@ -244,9 +289,13 @@ mod tests {
     use super::*;
     use crate::TransportError;
 
+    const fn secs(seconds: u64) -> Duration {
+        Duration::from_secs(seconds)
+    }
+
     fn after(seconds: u64, err: TokenError) -> Result<u64, String> {
-        let next = next(Duration::from_secs(seconds), err);
-        next.map(|d| d.as_secs()).map_err(|e| e.to_string())
+        let next = Pace::new(secs(seconds)).after(err);
+        next.map(|p| p.now.as_secs()).map_err(|e| e.to_string())
     }
 
     fn rejected(error: &str) -> TokenError {
@@ -271,6 +320,54 @@ mod tests {
             assert_eq!(after(40, lost.clone()), Ok(60));
             assert_eq!(after(90, lost), Ok(90), "never faster than asked");
         }
+    }
+
+    #[test]
+    fn a_provider_that_is_back_is_asked_as_often_as_before() {
+        let away = || TokenError::Server { status: 503 };
+        let slow = Pace::new(secs(5)).after(away()).unwrap();
+        let slower = slow.after(away()).unwrap();
+        assert_eq!((slower.now, slower.least), (secs(20), secs(5)));
+        let back = slower.after(rejected("authorization_pending")).unwrap();
+        assert_eq!(back, Pace::new(secs(5)));
+        let slowed = slower.after(rejected("slow_down")).unwrap();
+        assert_eq!(slowed, Pace::new(secs(10)));
+    }
+
+    #[test]
+    fn the_last_time_is_just_before_the_end_and_never_too_soon() {
+        for (least, life) in [
+            (5, 600),
+            (5, 11),
+            (5, 12),
+            (3, 5),
+            (1, 3),
+            (7, 8),
+            (60, 100),
+        ] {
+            let (pace, mut at, mut asked) = (Pace::new(secs(least)), 0, Vec::new());
+            while at < life {
+                let pause = pace.pause(secs(life - at)).as_secs();
+                assert!(pause >= least, "{least} of {life}: too soon");
+                at += pause;
+                asked.push(at);
+            }
+            asked.retain(|at| *at < life);
+            assert_eq!(
+                asked.last(),
+                Some(&(life - 1)),
+                "{least} of {life}: {asked:?}"
+            );
+        }
+        // Slowed down by an outage, which the provider didn't ask for.
+        let away = Pace {
+            least: secs(5),
+            now: secs(60),
+        };
+        assert_eq!(away.pause(secs(300)), secs(60));
+        assert_eq!(away.pause(secs(30)), secs(29));
+        // The provider wants more time than there is: never asked again.
+        assert!(Pace::new(secs(15)).pause(secs(10)) > secs(10));
     }
 
     #[test]
