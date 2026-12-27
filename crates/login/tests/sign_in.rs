@@ -409,7 +409,7 @@ async fn a_sign_in_that_is_refused_is_given_up_as_the_app_said() {
     assert!(matches!(without, SignInError::IdToken { .. }));
     assert_eq!(without.not_revoked(), None);
     let token = issuer.world().last("/revoke").1["token"].clone();
-    assert!(!issuer.world().is_alive(&token));
+    assert!(token.starts_with("rt-canary") && !issuer.world().is_alive(&token));
 
     // Why it could not be ended is said.
     issuer.world().tokens = json!({});
