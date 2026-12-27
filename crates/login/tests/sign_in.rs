@@ -401,10 +401,19 @@ async fn a_sign_in_that_is_refused_is_given_up_as_the_app_said() {
         case.unwrap();
     }
 
-    // Why it could not be ended is said.
+    // Nor is one lost that comes with no ID token at all.
     let issuer = Issuer::start().await;
-    issuer.world().claims = another;
     let ending = config(&issuer).with_ending(Replaced::Revoke);
+    issuer.world().tokens = json!({ "id_token": null });
+    let without = refused(Way::Paste, &issuer, &ending).await;
+    assert!(matches!(without, SignInError::IdToken { .. }));
+    assert_eq!(without.not_revoked(), None);
+    let token = issuer.world().last("/revoke").1["token"].clone();
+    assert!(!issuer.world().is_alive(&token));
+
+    // Why it could not be ended is said.
+    issuer.world().tokens = json!({});
+    issuer.world().claims = another;
     issuer.world().document = json!({ "revocation_endpoint": null });
     let no_way = refused(Way::Paste, &issuer, &ending).await;
     assert_eq!(no_way.not_revoked(), Some(&NotRevoked::NoEndpoint));
