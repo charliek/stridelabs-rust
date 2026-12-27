@@ -11,6 +11,8 @@ for a consumer's pin.
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-27
+
 ### ML-DSA-44 access tokens, opt-in (stridelabs-auth, stridelabs-mcp)
 
 A verifier can accept access tokens signed with ML-DSA-44 (FIPS 204, a
@@ -48,206 +50,46 @@ turns the algorithm on.
 later; jsonwebtoken already brought it, so no crate joins the graph.
 `client-assertion` still gates `AssertionSigner`.
 
-### stridelabs-login: the first question to the provider can be stopped
-
-Additive (feature `cli`).
-
-- **`begin_device_or_stop` and `begin_pasted_or_stop`** are `begin_device` and
-  `begin_pasted` until `stop` is ready, and then end in `Stopped` at once. Without
-  them, an app that had called `listen_for_ctrl_c` went on after a press while the
-  provider was slow to answer: a code or an address was still shown.
-
-**What each app changes.** Nothing to compile. These two in place of the plain ones,
-if it listens for Ctrl-C and doesn't race them itself.
-
-### stridelabs-login: no sign-in left behind by the browser's code
-
-Additive (feature `cli`), for signing in with a browser here and by pasting.
-
-- **A lost answer to the code is not lost without a word.** It may have held the
-  tokens. The provider is asked once more with the same code, if
-  `ClientConfig::with_ending` says `Revoke`: one like slauth then ends what the code
-  was used for, and tokens that come are given up. Without `Revoke` nothing is asked.
-- `SignInError::AnswerLost`: that answer was lost, and the code is of no more use.
-  `helps()` says `SigningIn`. It was `Exchange`, with `Waiting`, and `not_revoked`
-  said that nothing was left. It now tells what may live on at the provider, and a
-  warning is logged then.
-- **`sign_in_or_stop`** is `sign_in` until `stop` is ready, when the person presses
-  Ctrl-C, say. Once the browser is back, the exchange is finished and the sign-in
-  given up. `SignInError::Stopped` tells what is left of it.
-- **`listen_for_ctrl_c` and `ctrl_c`**: one listener for the whole program, which both
-  apps had written nearly alike. It keeps a press that comes between two steps, ends
-  the program when the key is pressed again a second or more later, and leaves a key
-  alone that a script had set to be ignored. New dependency of `cli`: `ctrlc` (and
-  `nix`; on macOS `dispatch2`).
-- An answer of 429 no longer counts as a lost one, for a short code neither: the
-  provider turned the question away.
-
-**What each app changes.** Nothing to compile. An app that prints
-`SignInError::not_revoked` and follows `helps()` says the right thing about a lost
-answer, with another exit code than before if it has one for signing in again.
-`sign_in_or_stop` in place of `sign_in`, if it listens for Ctrl-C; and
-`listen_for_ctrl_c` in place of its own listener.
-
-### stridelabs-login: a wait for a code can be stopped
-
-Additive (feature `cli`).
-
-- **`PendingDevice::wait_or_stop(stop)`** is `wait` until `stop` is ready, when the
-  person presses Ctrl-C, say. A question on its way is heard out. When an answer was
-  lost, which may have held the tokens, the provider is asked once more; what comes
-  is ended if `ClientConfig::with_ending` says `Revoke`. Without that nothing more is
-  asked, since it could begin a sign-in that can't be ended.
-- `DeviceError::Stopped`, and `DeviceError::not_revoked()`: why a sign-in lives on at
-  the provider, or may.
-- `DeviceError::AnswerLost`: an answer was lost, which may have held the tokens, and
-  the code is of no more use. `helps()` says `SigningIn`. It was `Refused` with
-  `invalid_grant`, `Expired`, or whatever else ended the wait. Where the provider
-  didn't settle it, `not_revoked` says so, and a warning is logged.
-
-**What each app changes.** Nothing to compile. Then `wait_or_stop` in place of `wait`,
-with a future that listens for Ctrl-C, and a line to the person where
-`DeviceError::not_revoked` is something. The README says what to mind at the question
-that follows.
-
-### stridelabs-login: what its apps found before the first tag
-
-For apps that pin a commit since the crate was merged (feature `cli`). The login
-file is as it was.
-
-**What breaks:** `SignInError::IdToken(why)` is `IdToken { why, not_revoked }`.
-Match it as `IdToken { .. }`.
-
-Fixed:
-
-- **A sign-in that the crate refuses is not lost without a word.** The provider
-  has begun it by the time that its ID token is read. `ClientConfig::with_ending`
-  says what becomes of it, `SignInError::not_revoked` why it lives on. An app that
-  doesn't say leaves it to run out, and a warning is logged.
-- **A login that others could read is ended** when it is replaced or signed out.
-  It is still never used. One that others could write is not read at all, as
-  before, and the app is told that it was not ended.
-- A client that may not sign in with a code, and is told so only while it waits, is
-  `ClientNotAllowed` there too, so `instead()` names pasting.
-- A login file that its owner may not read is `StoreError::Unusable`: signing in
-  again replaces it.
-
-Added:
-
-- `SignInError::PasswordTooOld`, which was one of `IdToken`'s: `helps()` says
-  `SigningIn`. An ID token that doesn't tell the password's time stays `IdToken`.
-- `Tokens::first`: the first token, with no `Option` about it.
-
-**What each app changes.** To compile, neither falconer nor parcel anything.
-falconer's test of a password that is too old expects another sentence and exit code
-3. Then, in both: `with_ending` where the `ClientConfig` is made (falconer: `Revoke`;
-parcel: what its `ending` says of the issuer), a line to the person where
-`SignInError::not_revoked` is something, and `first()` where the first token is asked
-for. parcel: `PasswordTooOld` as exit code 3 where it lists its errors; and a client
-that keeps no connection, as falconer has it.
-
-### stridelabs-login: the calls its two command lines share
-
-What falconer and parcel each wrote by hand (feature `cli`). The login file is
-as it was.
-
-**What breaks**, for an app that pins a commit since the crate was merged:
-
-- `CallbackError::Denied` is `Denied { description }`, the provider's own
-  sentence, cleaned; and `DeviceError::Denied` is `Denied {}`, with none, since
-  the answer it stands in can quote the device code. Match both as
-  `Denied { .. }`: more can be added without another break. The message is the
-  same, and `WebError::Denied` too.
-
-Added:
-
-- `Session::settle`: stores a sign-in or gives it up, by what the person and the
-  app's server said (`Kept`, `NotKept`). The app is asked about one that was
-  refused too: `Replaced::Leave` leaves it, and says so.
-- `ClientConfig::with_resource_at`: only a resource that is at the server's own
-  address (`LocalNames`, `ResourceError`).
-- `Credential` and `Tokens`: a token for a request, another after a 401, and no
-  third. `Credential::given` refuses a text that no header can carry.
-- `Way::choose` (`Wishes`, `Place`), and `instead()` on `SignInError` and
-  `DeviceError`: which way to sign in, and which to try next.
-- `helps()` on `SessionError`, `SignInError` and `DeviceError` (`Helps`).
-- `SystemOpener::telling`: the address, before the browser opens.
-- Feature `test-support`: `SignedIn::for_test`.
-
-Changed:
-
-- The provider of a replaced login has 8 seconds to end it, where it had up to
-  18. `ending` is asked once the new login is stored, so an app can say so there.
-- `StoreError::Unusable` is now only about the login that is there, which signing
-  in again replaces. What that doesn't mend is `StoreError::Io`: a directory or a
-  lock file of another user, a directory in the login's place, a new login that
-  is too large.
-- `WebSignIn` refuses a discovery document whose `userinfo_endpoint` is no text,
-  as before the last change: it is asked for again after 5 seconds. A command
-  line goes on without.
-
-**What each app changes.** falconer: `Denied { .. }` in two matches. parcel: the
-same two in its command line; nothing in its server. Moving onto the new calls
-is up to them.
-
-### stridelabs-login: what its first two command lines found
-
-For apps that pin a commit since the crate was merged. **No type or function
-changed its shape, and neither did the login file.**
-
-Added:
-
-- `Session::adopt_with` gives back `Adopted`: whose login was replaced, and why
-  it lives on at the provider if it does (`NotAdopted` when the new one could
-  not be stored). The app decides between `Revoke` and `Leave` by the login that
-  is really replaced, and by the new one's own when that could not be stored.
-  `NotRevoked::Left` says that it chose `Leave`. With `adopt`, a new sign-in that
-  is neither stored nor ended for that reason is now a warning in the log.
-- `SignedIn::leave` gives a sign-in up on purpose where ending one ends others.
-  One that is dropped, neither kept nor ended, logs a warning.
-
-Changed:
-
-- `SystemOpener` watches the browser's starter for up to a second, and fails
-  when that does: a machine with no browser set up no longer waits in silence.
-- `begin_device` answers `ClientNotAllowed` to `invalid_scope` too. A code is
-  asked about a last time just before it ends, when the pace leaves time for it:
-  the provider's own, which is kept to again once one that was away is back.
-- `Denied` reads "the sign-in was declined, or this account may not use the
-  app": a provider says `access_denied` for both. The page in the browser shows
-  the provider's own sentence.
-- An account whose ID token has neither email nor name gets them from the
-  userinfo endpoint, when the scope asks for either (feature `cli`).
-- "Could not connect to" names the port, when the address does.
-- A client id may hold spaces (RFC 6749, appendix A.1).
-- `WebSignIn` remembers a failed discovery for 5 seconds, so an outage is not
-  asked about by every request in turn.
-
 ### A new crate, stridelabs-login: signing in with OpenID Connect
 
 For the apps whose command lines and servers sign people in through slauth, or
 another OpenID Connect provider; falconer and parcel are the first two.
-**Nothing changes in the other crates.** `default = []`; two features:
+The workspace version moves to 0.15.0.
+`default = []`; three features:
 
-- **`cli`** (macOS and Linux). `sign_in` through a loopback redirect,
-  `begin_pasted` for a browser on another machine, `begin_device` for the
-  device grant (RFC 8628), and `Session`: one login file, mode 0600, that any
-  number of short-lived processes share. A refresh happens once, under a lock,
-  after there is room on the disk for its result. Only `invalid_grant` ends a
-  login. Signing out revokes (RFC 7009) and deletes. No browser is opened
-  without a terminal, and no refresh token is ever printed. The file format
-  and names are those of falconer's copy, whose logins open as they are.
-- **`web`**. `WebSignIn`: the code flow of an app's server with PKCE, `state`,
+- **`cli`** (macOS and Linux), for a command line:
+  - Three ways to sign in: `sign_in` with a browser here, `begin_pasted` for one on
+    another machine, `begin_device` for a short code (RFC 8628). `Way` picks one, and
+    `instead()` the next where one won't do.
+  - `Session`: one login file, mode 0600, that any number of short-lived processes
+    share. A refresh happens once, under a lock. Only `invalid_grant` ends a login.
+    `settle` stores a new sign-in or gives it up; signing out revokes (RFC 7009).
+    The file is the one that falconer had, whose logins open as they are.
+  - `Credential` and `Tokens`: a token for a request, and another after a 401.
+  - `not_revoked()` tells of a sign-in that the crate gave up and that may live on at
+    the provider, also after an answer that was lost. `with_ending` says whether the
+    crate may end one.
+  - Ctrl-C: `listen_for_ctrl_c` and `ctrl_c`, for `sign_in_or_stop`,
+    `begin_device_or_stop`, `begin_pasted_or_stop` and `wait_or_stop`.
+  - `with_resource_at` lets a server name only a resource of its own. `helps()` says
+    what helps against an error.
+- **`web`**, for an app's server. `WebSignIn`: the code flow with PKCE, `state`,
   `nonce` and RFC 9207's `iss`; a public client, a client secret or
-  `private_key_jwt` (stridelabs-auth's `AssertionSigner`); the ID token's
-  checks (RS256) through stridelabs-auth's `Verifier`. `Cookie` and
-  `CookieKey` keep parcel's cookies: a session is the same byte for byte, and
-  a sign-in under way during the switch opens on either side of it.
+  `private_key_jwt`; the ID token's checks (RS256) through stridelabs-auth's
+  `Verifier`. `Cookie` and `CookieKey` keep parcel's cookies as they are.
+- **`test-support`**: `SignedIn::for_test`, for an app's own tests.
 
-The consumer's `reqwest::Client` is used throughout, so the crate selects no
-TLS (CI-guarded, as is that `cli` brings no JWT library and no server crate).
-Workspace: `rustix` and `subtle` are named in `[workspace.dependencies]`; both
-were in `Cargo.lock` already.
+The consumer's `reqwest::Client` is used throughout, so the crate selects no TLS, and
+`cli` brings no JWT library and no server crate (both CI-guarded). New in
+`Cargo.lock`: `ctrlc` with `nix`, and on macOS `dispatch2`, `block2`,
+`objc2` and `objc2-encode`.
+
+**To an app that pinned a commit of it before this tag:** from `4d73d00` on nothing
+breaks. Before that, `CallbackError::Denied` and `DeviceError::Denied` became
+`Denied { .. }`, and `SignInError::IdToken(why)` became `IdToken { .. }`. Before
+`a7e7f17`, `SessionError::Refused(why)` became `Refused { why, oauth_error }`,
+`WebError::Userinfo(why)` became `Userinfo { why, transient }`, and the `source` of
+`StoreError::Io` became `error`.
 
 ## [0.14.2] - 2026-12-24
 

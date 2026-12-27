@@ -68,14 +68,14 @@ app's.
 
 ## Adding the dependency
 
-No release has this crate yet, so pin the merged commit:
+From `v0.15.0` on, the first release with this crate:
 
 ```toml
 [dependencies]
-stridelabs-login = { git = "https://github.com/charliek/stridelabs-rust.git", rev = "<commit>", features = ["cli"] } # a server: ["web"]
+stridelabs-login = { git = "https://github.com/charliek/stridelabs-rust.git", tag = "v0.15.0", features = ["cli"] } # a server: ["web"]
 ```
 
-Pin every `stridelabs-*` crate of an app to the same commit. See the workspace
+Pin every `stridelabs-*` crate of an app to the same tag. See the workspace
 root README for the local `[patch]` co-development snippet.
 
 **The HTTP client is yours**, and with it the TLS stack. Build it with

@@ -44,13 +44,13 @@ Pin the tag:
 
 ```toml
 [dependencies]
-stridelabs-observability = { git = "https://github.com/charliek/stridelabs-rust.git", tag = "v0.14.2" }
+stridelabs-observability = { git = "https://github.com/charliek/stridelabs-rust.git", tag = "v0.15.0" }
 
 # with Prometheus wiring:
-stridelabs-observability = { git = "https://github.com/charliek/stridelabs-rust.git", tag = "v0.14.2", features = ["prometheus"] }
+stridelabs-observability = { git = "https://github.com/charliek/stridelabs-rust.git", tag = "v0.15.0", features = ["prometheus"] }
 
 # with the peer-address fallback for request logs (and Prometheus wiring):
-stridelabs-observability = { git = "https://github.com/charliek/stridelabs-rust.git", tag = "v0.14.2", features = ["axum", "prometheus"] }
+stridelabs-observability = { git = "https://github.com/charliek/stridelabs-rust.git", tag = "v0.15.0", features = ["axum", "prometheus"] }
 ```
 
 (During development against an unreleased commit, pin `rev = "<sha>"` instead
