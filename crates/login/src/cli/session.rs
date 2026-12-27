@@ -360,14 +360,19 @@ impl Session {
     /// Store a new sign-in in the place of the one there was, if any. If it
     /// can't be stored, it is revoked (but see [`Replaced::Leave`]).
     ///
-    /// A sign-in that lives on at the provider is only logged here:
+    /// A sign-in that lives on at the provider is only logged here, and an old
+    /// one that the app chose to leave not even that:
     /// [`adopt_with`](Self::adopt_with) says so to the app.
     pub async fn adopt(&self, signed_in: SignedIn, replaced: Replaced) -> Result<(), SessionError> {
         let (which, not_revoked, adopted) = match self.adopt_with(signed_in, |_| replaced).await {
-            Ok(done) => ("replaced", done.not_revoked, Ok(())),
+            // To leave the old one is what the app asked for.
+            Ok(done) => {
+                let not_revoked = done.not_revoked.filter(|why| *why != NotRevoked::Left);
+                ("replaced", not_revoked, Ok(()))
+            }
             Err(failed) => ("new", failed.not_revoked, Err(failed.why.into())),
         };
-        if let Some(why) = not_revoked.filter(|why| *why != NotRevoked::Left) {
+        if let Some(why) = not_revoked {
             tracing::warn!("the {which} sign-in was not revoked: {why}");
         }
         adopted

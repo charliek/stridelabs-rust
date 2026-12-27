@@ -497,6 +497,19 @@ async fn the_app_decides_by_the_login_that_is_replaced() {
     assert_eq!(done.replaced.unwrap().config.issuer(), other.url);
     assert!(other.world().is_alive(&theirs));
     assert_eq!(other.world().count("/revoke"), 0);
+
+    // One that can't be stored is given up as its own provider allows, not as
+    // that of the login that stays.
+    let theirs = signed_in(&other).await;
+    session.adopt(theirs, Replaced::Revoke).await.unwrap();
+    let new = signed_in(&one).await;
+    let before = one.world().count("/revoke");
+    read_only(dir.path(), true);
+    let failed = session.adopt_with(new, ending).await;
+    read_only(dir.path(), false);
+    assert_eq!(failed.unwrap_err().not_revoked, None);
+    assert_eq!(one.world().count("/revoke"), before + 1);
+    assert_eq!(other.world().count("/revoke"), 0);
 }
 
 #[tokio::test]

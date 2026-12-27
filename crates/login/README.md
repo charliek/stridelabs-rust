@@ -146,7 +146,9 @@ if let Some(out) = session.sign_out().await? {
   slauth. At a provider where revoking one refresh token ends the browser's
   whole session, as Keycloak does, use `Leave`. `adopt_with` is told which by
   the login that is really replaced, and gives back whose it was and whether it
-  lives on at the provider; `adopt` only logs that.
+  lives on at the provider; `adopt` only logs that, and nothing about an old one
+  that was to be left. The same choice is made for a new sign-in that couldn't be
+  stored: with `Leave` it isn't ended.
 - **`SystemOpener` opens no browser unless stdin and stderr are terminals**, so
   a script or an agent never does. `local_browser` helps an app choose between
   the three ways. A browser that doesn't start is `SignInError::Opener`, so the

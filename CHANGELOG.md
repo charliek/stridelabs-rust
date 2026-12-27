@@ -58,7 +58,9 @@ Added:
 - `Session::adopt_with` gives back `Adopted`: whose login was replaced, and why
   it lives on at the provider if it does (`NotAdopted` when the new one could
   not be stored). The app decides between `Revoke` and `Leave` by the login that
-  is really replaced. `NotRevoked::Left` says that it chose `Leave`.
+  is really replaced, and by the new one's own when that could not be stored.
+  `NotRevoked::Left` says that it chose `Leave`. With `adopt`, a new sign-in that
+  is neither stored nor ended for that reason is now a warning in the log.
 - `SignedIn::leave` gives a sign-in up on purpose where ending one ends others.
   One that is dropped, neither kept nor ended, logs a warning.
 
