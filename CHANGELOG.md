@@ -67,8 +67,8 @@ Changed:
 - `SystemOpener` watches the browser's starter for up to a second, and fails
   when that does: a machine with no browser set up no longer waits in silence.
 - `begin_device` answers `ClientNotAllowed` to `invalid_scope` too. A code is
-  asked about a last time just before it ends, never sooner than the provider
-  wants, and as often as before once a provider that was away is back.
+  asked about a last time just before it ends, when the pace leaves time for it:
+  the provider's own, which is kept to again once one that was away is back.
 - `Denied` reads "the sign-in was declined, or this account may not use the
   app": a provider says `access_denied` for both. The page in the browser shows
   the provider's own sentence.

@@ -201,7 +201,8 @@ impl PendingDevice {
     }
 
     /// Wait until the person has approved it, asking the provider no more
-    /// often than it wants, and a last time just before the code ends.
+    /// often than it wants, and a last time just before the code ends if that
+    /// leaves time for it.
     /// Dropping this gives the sign-in up.
     pub async fn wait(self) -> Result<SignedIn, DeviceError> {
         let endpoint = self.document.token(Rule::OnTheIssuersOrigin);
@@ -272,14 +273,15 @@ impl Pace {
 
     /// How long until it is asked again, with `left` until the code ends. The
     /// last time is to be just before that, for an approval in the last
-    /// moments, and never sooner than the provider wants: so when there is no
-    /// room for one more in between, that one is left out.
+    /// moments, and never sooner than the pace allows, which a provider that
+    /// is away has slowed: so when there is no room for one more in between,
+    /// that one is left out.
     fn pause(self, left: Duration) -> Duration {
         let last = left.saturating_sub(LAST);
         if self.now + self.least <= last {
             self.now
         } else {
-            self.least.max(last)
+            self.now.max(last)
         }
     }
 }
@@ -359,15 +361,15 @@ mod tests {
                 "{least} of {life}: {asked:?}"
             );
         }
-        // Slowed down by an outage, which the provider didn't ask for.
+        // Slowed by an outage: the last time waits for that too, and is left
+        // out when it can't.
         let away = Pace {
             least: secs(5),
-            now: secs(60),
+            now: secs(40),
         };
-        assert_eq!(away.pause(secs(300)), secs(60));
-        assert_eq!(away.pause(secs(30)), secs(29));
-        // The provider wants more time than there is: never asked again.
-        assert!(Pace::new(secs(15)).pause(secs(10)) > secs(10));
+        assert_eq!(away.pause(secs(100)), secs(40));
+        assert_eq!(away.pause(secs(45)), secs(44));
+        assert_eq!(away.pause(secs(10)), secs(40));
     }
 
     #[test]
