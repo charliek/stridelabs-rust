@@ -35,7 +35,7 @@ or a log filter that reads it. Neither door sends a `Retry-After`.
 
 - **`AppError::ServiceUnavailable(anyhow::Error)`** is new: a 503 whose detail is
   logged, and is in neither the body nor the `Display`. An exhaustive `match` on
-  `AppError` needs an arm for it.
+  `AppError` needs an arm for it, so the workspace version moves to 0.16.0.
 - **`AuthError::is_unavailable()`** is new: whether an error says nothing about
   the token. Both doors ask it; an app with a mapping of its own can, in place of
   its list of variants.
