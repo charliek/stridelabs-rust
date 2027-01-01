@@ -176,8 +176,8 @@ time = { version = "0.3", features = ["serde"] }
 # stridelabs-voice's UTC windows: the day and month a budget counts in, read
 # off `Utc::now()` (`now`, which is `std`). No `clock` (the local time zone,
 # `iana-time-zone`), no `oldtime`, no `wasmbind`: nothing here reads a local
-# time. Already in the lock (0.4.45, through rmcp and schemars), so nothing
-# is added to it.
+# time. stridelabs-voice alone brings it into the graph: rmcp and schemars only
+# use it behind features that are off here.
 chrono = { version = "0.4", default-features = false, features = ["now"] }
 bytes = "1"
 futures = "0.3"

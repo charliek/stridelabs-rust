@@ -54,6 +54,9 @@ fn the_first_install_makes_aws_lc_rs_the_default_and_later_ones_keep_it() {
     // And the call the install exists for: a builder that relies on the
     // process default gets that provider instead of deriving (or panicking
     // over) one from crate features.
+    // rustls 0.23.49 deprecates it in favour of naming a provider; the
+    // dependencies that still call it are who the install is for.
+    #[allow(deprecated)]
     let config = rustls::ClientConfig::builder()
         .with_root_certificates(rustls::RootCertStore::empty())
         .with_no_client_auth();
