@@ -89,6 +89,13 @@ repository now: slauth's tests ask git for the files, and imgmcp's build script 
 the commit.
 **No crate changes.**
 
+### The consumer check's disk cache is bounded
+
+`scripts/downstream-check.sh` kept every consumer's build for good, 30 GB of them.
+Each run first removes the ones created more than 7 days ago
+(`DOWNSTREAM_CACHE_DAYS`), whichever consumers it is for. `--dry-run` names them.
+**No crate changes.**
+
 ## [0.15.0] - 2026-12-27
 
 ### ML-DSA-44 access tokens, opt-in (stridelabs-auth, stridelabs-mcp)
