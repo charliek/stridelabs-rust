@@ -263,6 +263,12 @@ impl RedisError {
 /// and never from its text (see the module docs for what that can quote).
 /// Also what this crate's own log lines say about a redis-rs error.
 pub(crate) fn describe(error: &redis::RedisError) -> String {
+    // First, because redis-rs 1.8.4 and later also keep the server's reply to a
+    // refused `AUTH`: its code (`ERR` from a server with no such user command)
+    // says less than that the credentials were refused.
+    if error.kind() == redis::ErrorKind::AuthenticationFailed {
+        return "authentication failed".to_owned();
+    }
     // An error reply, or redis-rs's verdict on one (a refused `SELECT`):
     // `code` is redis-rs's fixed string for a code it knows, else the
     // reply's first word, which only the table may repeat.
@@ -277,7 +283,6 @@ pub(crate) fn describe(error: &redis::RedisError) -> String {
     match error.kind() {
         redis::ErrorKind::Io => describe_io(error),
         redis::ErrorKind::Parse => "the reply was not well-formed RESP".to_owned(),
-        redis::ErrorKind::AuthenticationFailed => "authentication failed".to_owned(),
         redis::ErrorKind::InvalidClientConfig => "invalid client configuration".to_owned(),
         redis::ErrorKind::RESP3NotSupported => "the server does not support RESP3".to_owned(),
         redis::ErrorKind::UnexpectedReturnType => "a reply of an unexpected type".to_owned(),
