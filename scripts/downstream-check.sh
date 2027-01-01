@@ -51,9 +51,9 @@
 #     ($SCRATCH/downstream/.lock) or its logs directory, which is recreated
 #     empty (mode 700) once the lock is held, so no log is ever written
 #     through a symlink somebody left there. A consumer repo or the library that is,
-#     holds or sits inside $SCRATCH/downstream is refused before anything
-#     happens (a dry run refuses too), so a mistaken DOWNSTREAM_<NAME>_REPO
-#     cannot be the directory that is recreated.
+#     holds or sits inside $SCRATCH is refused before anything happens (a dry
+#     run refuses too), so a mistaken DOWNSTREAM_<NAME>_REPO cannot be a
+#     directory that is recreated or removed.
 #   - Everything cargo prints passes through `redact` before the terminal or a
 #     log sees it: URL userinfo and the values of token/password/secret/key
 #     parameters are masked (a failing test can print the URL it could not
@@ -172,8 +172,8 @@
 #   DOWNSTREAM_LIB overrides the library path (default: the checkout this
 #   script is in), DOWNSTREAM_SCRATCH the scratch root (default:
 #   ${XDG_CACHE_HOME:-$HOME/.cache}/stridelabs-downstream; the target dirs are
-#   large, so point it at a roomy disk), DOWNSTREAM_CACHE_DAYS the whole days a
-#   target dir is kept (default 7), DOWNSTREAM_LOCK_TIMEOUT the seconds to wait
+#   large, so point it at a roomy disk), DOWNSTREAM_CACHE_DAYS the days a
+#   target dir is kept (a whole number, default 7), DOWNSTREAM_LOCK_TIMEOUT the seconds to wait
 #   for the lock (default 3600).
 #
 # Needs git, tar, mise and jq (cargo metadata proves the patch applied).
@@ -298,11 +298,14 @@ esac
 
 # Whether a consumer's target dir is due for removal. cargo writes CACHEDIR.TAG
 # when it creates a target dir and never again, so its date is the dir's age. A
-# dir without one, or reached through a symlink, is not ours to remove.
+# dir without one (the signature is the tag's own, fixed by its specification),
+# or reached through a symlink, is not ours to remove. In minutes, because GNU
+# and BSD find round `-mtime`'s days differently.
 target_expired() { # consumer
   local dir=$SCRATCH/target-$1
   [ "$(canon "$dir")" = "$dir" ] &&
-    [ -n "$(find "$dir/CACHEDIR.TAG" -mtime "+$CACHE_DAYS" 2>/dev/null)" ]
+    [ -n "$(find "$dir/CACHEDIR.TAG" -type f -mmin "+$((10#$CACHE_DAYS * 1440))" 2>/dev/null)" ] &&
+    grep -q '^Signature: 8a477f597d28d172789f06886806bc55' "$dir/CACHEDIR.TAG"
 }
 
 # ------------------------------------------------------------ consumer table
@@ -1190,10 +1193,11 @@ if [ "${#PROBLEMS[@]}" -gt 0 ]; then
 fi
 
 # Path safety, before anything is created or removed (a dry run refuses too).
-# Each run recreates $WORK/<consumer> with rm -rf, so nothing the run reads
-# from may be that directory, sit inside $WORK, or hold it; and $WORK and each
-# archive directory must be where they say once symlinks are resolved. The
-# scratch root, the library and the repos are already physical paths.
+# Each run recreates $WORK/<consumer> with rm -rf, and removes old target dirs,
+# so nothing the run reads from may be the scratch root, sit inside it, or hold
+# it; and $WORK and each archive directory must be where they say once symlinks
+# are resolved. The scratch root, the library and the repos are already physical
+# paths.
 PATH_BAD=0
 for c in $KNOWN_CONSUMERS; do
   printf -v "pinned_repo_$c" '%s' '' # nothing inherited from the environment
@@ -1204,8 +1208,8 @@ path_problem() {
 }
 [ "$(canon "$WORK")" = "$WORK" ] ||
   path_problem "$WORK does not resolve to itself (a symlink?); nothing under it would be safe to remove"
-if nested "$LIB" "$WORK"; then
-  path_problem "the library ($LIB) overlaps the archive root $WORK; point DOWNSTREAM_LIB or DOWNSTREAM_SCRATCH elsewhere"
+if nested "$LIB" "$SCRATCH"; then
+  path_problem "the library ($LIB) overlaps the scratch root $SCRATCH; point DOWNSTREAM_LIB or DOWNSTREAM_SCRATCH elsewhere"
 fi
 for c in "${CONSUMERS[@]}"; do
   load_consumer "$c"
@@ -1216,8 +1220,8 @@ for c in "${CONSUMERS[@]}"; do
   else
     path_problem "cannot resolve $c's repo path $C_REPO"
   fi
-  if nested "$C_REPO" "$WORK"; then
-    path_problem "$c's repo ($C_REPO) overlaps the archive root $WORK; point DOWNSTREAM_${C_UPPER}_REPO or DOWNSTREAM_SCRATCH elsewhere"
+  if nested "$C_REPO" "$SCRATCH"; then
+    path_problem "$c's repo ($C_REPO) overlaps the scratch root $SCRATCH; point DOWNSTREAM_${C_UPPER}_REPO or DOWNSTREAM_SCRATCH elsewhere"
   fi
   [ "$(canon "$C_DIR")" = "$WORK/$c" ] ||
     path_problem "$C_DIR does not resolve to $WORK/$c (a symlink?); it would not be safe to remove"
@@ -1340,7 +1344,9 @@ mkdir -m 700 -- "$LOGS" || die "cannot create $LOGS"
 for c in $KNOWN_CONSUMERS; do
   target_expired "$c" || continue
   printf 'removing %s (created more than %s days ago)\n' "$SCRATCH/target-$c" "$CACHE_DAYS"
-  rm -rf -- "${SCRATCH:?}/target-$c" || die "cannot remove $SCRATCH/target-$c"
+  # The tag goes last: a removal cut short is then finished by the next run.
+  find "${SCRATCH:?}/target-$c" -mindepth 1 -maxdepth 1 ! -name CACHEDIR.TAG -exec rm -rf -- {} + &&
+    rm -rf -- "${SCRATCH:?}/target-$c" || die "cannot remove $SCRATCH/target-$c"
 done
 
 # The library can change while this run waited for the lock (or sat in
