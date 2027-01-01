@@ -61,8 +61,8 @@ never in the error, and is not now.
 
 ### What the crates are tested against
 
-`Cargo.lock` moves to the newest compatible versions that were a week old: rmcp
-3.17.0 (from 3.9.0), redis 1.8.5, tokio 1.55.0, hyper 1.13.1, http 1.6.0, rustls
+`Cargo.lock` moves to compatible versions at least a week old: rmcp 3.17.0 (from
+3.9.0), redis 1.8.5, tokio 1.55.0, hyper 1.13.1, http 1.6.0, rustls
 0.23.49, aws-lc-rs 1.20.0, uuid 1.30.0, and the rest of the graph with them. An
 app builds with its own lock, so this changes what these crates are tested
 against and not what an app gets. **No version a crate requires moves, the minimum
@@ -70,8 +70,9 @@ Rust version stays 1.97, and no API changes.**
 
 For an app that makes the same moves in its own lock:
 
-- **rmcp 3.11** refuses methods whose capability the server does not advertise:
-  name every one it serves in `ServerCapabilities`. **3.12** puts its chrono
+- **rmcp 3.11**'s default handlers refuse a method whose capability the server
+  does not advertise (one it implements itself is still called): name what it
+  serves in `ServerCapabilities`. **3.12** puts its chrono
   support behind the `chrono` feature, a default one: with
   `default-features = false`, name it if you need it.
 - **tokio 1.55**'s `full` no longer turns `parking_lot` on.
