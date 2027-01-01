@@ -82,7 +82,7 @@ jobs:
       # than left to the action's default. Unlike RUSTFLAGS it also fails on
       # rustdoc warnings, so the Doc lane below is gated too.
       - name: Install Rust toolchain (from rust-toolchain.toml)
-        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
         with:
           build-warnings: deny
 
@@ -856,7 +856,7 @@ jobs:
       # harmless, kept as the belt to the config file's suspenders rather
       # than relying on the action's default not changing.)
       - name: cargo-deny (licenses, bans, sources)
-        uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           command: check
           command-arguments: licenses bans sources
@@ -871,7 +871,7 @@ jobs:
       # Pinned: an unpinned install floats to the newest release, so a tool
       # upgrade could change what this gate reports with no change here.
       - name: Install cargo-semver-checks
-        uses: taiki-e/install-action@c509219cf42fba86913069efd0ade2458c59337b # v2.90.1
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
           tool: cargo-semver-checks@0.51.0
 
@@ -980,10 +980,10 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust toolchain (from rust-toolchain.toml)
-        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
 
       - name: Install cargo-audit
-        uses: taiki-e/install-action@c509219cf42fba86913069efd0ade2458c59337b # v2.90.1
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
           tool: cargo-audit
 
@@ -1058,7 +1058,7 @@ jobs:
       # limen's own toolchain (its rust-toolchain.toml), found through
       # rust-src-dir, which is also the directory the cache keys on.
       - name: Install Rust toolchain (from limen/rust-toolchain.toml)
-        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
         with:
           rust-src-dir: limen
           build-warnings: deny
