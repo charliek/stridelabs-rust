@@ -332,6 +332,7 @@ mod tests {
     use axum::{Extension, Router};
     use serde_json::{json, Value};
     use stridelabs_auth::test_support::{TestClaims, TestKey};
+    use stridelabs_auth::JwksCache;
     use tower::ServiceExt;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -396,6 +397,7 @@ mod tests {
     struct Answer {
         status: StatusCode,
         challenge: Option<String>,
+        retry_after: bool,
         body: Value,
     }
 
@@ -420,10 +422,12 @@ mod tests {
                 .map(|v| v.to_str().unwrap()),
             Some("application/json")
         );
+        let retry_after = response.headers().contains_key("retry-after");
         let bytes = to_bytes(response.into_body(), 1 << 16).await.expect("body");
         Answer {
             status,
             challenge,
+            retry_after,
             body: serde_json::from_slice(&bytes).expect("a JSON body"),
         }
     }
@@ -508,21 +512,91 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_jwks_outage_is_a_503_that_keeps_the_token() {
-        let server = issuer(ResponseTemplate::new(500)).await;
+    /// The primary key's set, `change` made to the key.
+    fn key_set(change: Value) -> ResponseTemplate {
+        let mut set: Value = serde_json::from_str(TestKey::primary().jwks_json()).expect("a JWKS");
+        let key = set["keys"][0].as_object_mut().expect("a key");
+        key.extend(change.as_object().expect("an object").clone());
+        ResponseTemplate::new(200).set_body_json(set)
+    }
 
-        let answer = send(app(layer_for(&server)), Some(&token(mcp_claims()))).await;
+    fn reporting(server: &MockServer, report_unusable_keys: bool) -> McpAuthLayer {
+        let cache = JwksCache::new(format!("{}/jwks", server.uri()), reqwest::Client::new())
+            .report_unusable_keys(report_unusable_keys);
+        let verifier = McpVerifier::with_cache(&resource(), resource().claim_checks(), cache);
+        McpAuthLayer::new(verifier.expect("the resource's own checks"))
+    }
 
-        assert_eq!(answer.status, StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(
-            answer.challenge, None,
-            "no challenge: the token is not at fault"
-        );
+    /// The whole answer to a token that got no verdict: no challenge, since
+    /// the token is not at fault, and nothing about which key or why.
+    async fn assert_unavailable(case: &str, layer: &McpAuthLayer, authorization: &str) {
+        let answer = send(app(layer.clone()), Some(authorization)).await;
+
+        assert_eq!(answer.status, StatusCode::SERVICE_UNAVAILABLE, "{case}");
+        assert_eq!(answer.challenge, None, "{case}");
+        assert!(!answer.retry_after, "{case}: neither door sends one");
         assert_eq!(
             answer.body,
-            json!({"error": "temporarily_unavailable", "error_description": UNAVAILABLE_DESCRIPTION})
+            json!({"error": "temporarily_unavailable", "error_description": UNAVAILABLE_DESCRIPTION}),
+            "{case}"
         );
+    }
+
+    async fn assert_unauthorized(case: &str, layer: &McpAuthLayer, authorization: &str) {
+        let answer = send(app(layer.clone()), Some(authorization)).await;
+
+        assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{case}");
+        assert_eq!(answer.body["error"], "invalid_token", "{case}");
+    }
+
+    /// These two put the cases of stridelabs-auth's `rest_door` tests to this
+    /// door: a REST route answers each with the same status.
+    #[tokio::test]
+    async fn keys_that_cannot_be_had_are_a_503_whatever_the_cache_reports() {
+        let claims = mcp_claims().build();
+        let good = token(mcp_claims());
+        for reports in [false, true] {
+            let down = issuer(ResponseTemplate::new(500)).await;
+            assert_unavailable("an outage", &reporting(&down, reports), &good).await;
+            let empty = issuer(ResponseTemplate::new(200).set_body_json(json!({"keys": []}))).await;
+            assert_unavailable("no keys", &reporting(&empty, reports), &good).await;
+
+            let up = jwks_issuer().await;
+            let warm = reporting(&up, reports);
+            // The control: with its keys, it lets the same token in.
+            let admitted = send(app(warm.clone()), Some(&good)).await;
+            assert_eq!(admitted.status, StatusCode::OK);
+            let unseen = format!("Bearer {}", TestKey::secondary().mint(&claims));
+            assert_unavailable("a key not seen yet", &warm, &unseen).await;
+
+            // And a bad token is still the caller's.
+            let forged = TestKey::secondary().mint_with_kid(TestKey::primary().kid(), &claims);
+            assert_unauthorized("a forged signature", &warm, &format!("Bearer {forged}")).await;
+            assert_unauthorized("not a token", &warm, "Bearer not-a-jwt").await;
+            assert_unauthorized("a key the issuer lacks", &reporting(&up, reports), &unseen).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_published_key_nobody_can_use_is_a_503_where_it_is_reported() {
+        let good = token(mcp_claims());
+        for (case, change, unreported) in [
+            ("for encryption", json!({"use": "enc"}), 401),
+            ("another type", json!({"kty": "XYZ"}), 401),
+            ("even e", json!({"e": "AQAA"}), 401),
+            ("bad base64", json!({"n": "***"}), 503),
+        ] {
+            let server = issuer(key_set(change)).await;
+            assert_unavailable(case, &reporting(&server, true), &good).await;
+
+            // The control: unreported, the same key is as it ever was.
+            let quiet = reporting(&server, false);
+            if unreported == 401 {
+                assert_unauthorized(case, &quiet, &good).await;
+            } else {
+                assert_unavailable(case, &quiet, &good).await;
+            }
+        }
     }
 
     #[tokio::test]

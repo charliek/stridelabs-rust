@@ -443,7 +443,7 @@ impl WebSignIn {
     ) -> Result<IdClaims, WebError> {
         let claims = verifier.verify_bearer_claims::<IdClaims>(id_token.expose());
         let claims = claims.await.map_err(|err| match err {
-            AuthError::Jwks(_) | AuthError::UnseenKid => WebError::Keys(err),
+            err if err.is_unavailable() => WebError::Keys(err),
             refused => WebError::IdToken(refused.to_string()),
         })?;
         let refuse = |why: &str| Err(WebError::IdToken(why.into()));

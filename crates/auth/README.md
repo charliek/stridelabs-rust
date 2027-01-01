@@ -521,9 +521,9 @@ checks are the same.)
 RS256, `sig` and `verify`. jsonwebtoken builds a verifier from a JWK without
 reading any of them, so without this an RSA key the issuer published for
 encryption (`use: enc`, `alg: RSA-OAEP`) would verify a token that names its
-kid. A kid with only unfit keys is `UnknownKid` (401), not `Jwks` (500): there
+kid. A kid with only unfit keys is `UnknownKid` (401), not `Jwks` (503): there
 is no verification key by that name, and the kid is the caller's to choose, so
-a 500 would hand anyone a way to raise the error rate whenever the issuer
+a 503 would hand anyone a way to raise the error rate whenever the issuer
 publishes encryption keys next to its signing keys. Keys sharing a kid are all
 considered, so a listed-first encryption key cannot hide the signing key. A
 cache built with `report_unusable_keys(true)` answers that case itself
@@ -605,8 +605,8 @@ monotonic clock.
   and it is off for a TTL under three refetch floors (below); without it,
   the first lookup at or after the TTL fetches.
 - **No stale fallback.** From the TTL on, a lookup waits for the fetch in
-  flight or starts one, and is refused with `AuthError::Jwks` (a 500 under
-  the `http` feature, a 503 `Unavailable` in stridelabs-mcp) if that fails.
+  flight or starts one, and is refused with `AuthError::Jwks` (a 503, from
+  the `http` feature and from stridelabs-mcp alike) if that fails.
   A key the issuer retired (say,
   because it leaked) stops verifying no later than one TTL after the last
   successful fetch that still published it, whatever the issuer is doing.
@@ -632,8 +632,8 @@ monotonic clock.
   - a kid **seen** in an earlier set and since removed is a retired key:
     `AuthError::UnknownKid` (401), so a client refreshes its token at once;
   - a kid **never seen** may be a rotation newer than the last fetch, or a
-    forged kid: `AuthError::UnseenKid`, "refetch suppressed" (a 500 under the
-    `http` feature, a 503 `Unavailable` in stridelabs-mcp, as for `Jwks`).
+    forged kid: `AuthError::UnseenKid`, "refetch suppressed" (a 503, as for
+    `Jwks`).
     The token is refused either way, and the next lookup past the floor
     refetches; a kid still absent after that refetch is `UnknownKid`.
 
@@ -761,30 +761,31 @@ query string, and a JWKS URL is configuration that can carry a credential.
 is a URL carrying one of those parts, when it is redacted the same way. A
 canary test pins both: a URL with a token in the query and userinfo in the
 authority, checked in the error's `Display`/`Debug`, in the line the `http`
-feature logs for the 500, and in each type's `Debug`.
+feature logs for the 503, and in each type's `Debug`.
 
 With the `http` feature:
 
 | `AuthError` | `AppError` | Status |
 |---|---|---|
-| `Jwks(_)` | `Internal(anyhow)` | 500 |
-| `UnseenKid` | `Internal(anyhow)` | 500 |
-| `UnusableKey(_)` | `Internal(anyhow)` | 500 |
+| `Jwks(_)` | `ServiceUnavailable(anyhow)` | 503 |
+| `UnseenKid` | `ServiceUnavailable(anyhow)` | 503 |
+| `UnusableKey(_)` | `ServiceUnavailable(anyhow)` | 503 |
 | everything else | `Unauthorized("invalid or missing credentials")` | 401 |
 
-A JWKS failure is *this service's* outage and says nothing about the caller's
-token, so it is a 500 whose detail is logged and not returned. So is a
-never-seen kid whose refetch the cache suppressed. Anyone can mint a token
-with a random kid, so forged kids inside the refetch floor are one logged 500
-each: their detail, `slauth JWKS: … refetch suppressed`, is distinct from a
+The first three are `AuthError::is_unavailable()`: keys that could not be had
+or used say nothing about the caller's token, so the answer is a 503 whose
+detail is logged and not returned, and the client keeps its token and retries.
+It is the status an MCP endpoint on stridelabs-mcp answers them with, which
+asks the same function. Neither answer carries a `Retry-After`. Anyone can
+mint a token with a random kid, so forged kids inside the refetch floor are one
+logged 503 each: their detail, `slauth JWKS: … refetch suppressed`, is distinct from a
 fetch failure's, so 5xx alerting can exclude it, and a consumer that cares
 about the volume rate-limits unauthenticated traffic. `AuthError` is
-`#[non_exhaustive]`: a consumer mapping it itself needs a wildcard arm, and
-should send `UnseenKid` and `UnusableKey` where it sends `Jwks` (an unusable
-published key is the issuer's defect; it only arises from a cache built with
+`#[non_exhaustive]`: a consumer mapping it itself asks `is_unavailable()`
+rather than listing variants (`UnusableKey` only arises from a cache built with
 `report_unusable_keys(true)`). Every other
-failure collapses to one generic 401 message: `AppError`'s contract is that a
-non-`Internal` payload reaches the client verbatim, and telling a caller which
+failure collapses to one generic 401 message: that payload reaches the client
+verbatim, and telling a caller which
 check failed ("audience is not accepted" vs "signature is invalid") is a free
 oracle for anyone assembling a token. The specific `AuthError` is still in the
 caller's hand before the conversion — log it there.

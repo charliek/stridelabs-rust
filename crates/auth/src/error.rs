@@ -63,7 +63,7 @@ pub enum AuthError {
     /// issuer may have rotated to a key not fetched yet, or the kid is
     /// forged. The token is refused either way; unlike
     /// [`AuthError::UnknownKid`], this is no verdict from the issuer, so the
-    /// house mappings treat it as a temporary server-side condition (a 5xx,
+    /// house mappings treat it as a temporary server-side condition (a 503,
     /// as for [`AuthError::Jwks`]), and the next lookup past the floor
     /// refetches.
     #[error("token signed by a key not seen yet; refetch suppressed")]
@@ -83,8 +83,8 @@ pub enum AuthError {
     /// all (an empty set is a failed fetch, never cached), or the cache holds
     /// no set inside its TTL and could not get one for this lookup (each
     /// case is listed on [`crate::JwksCache::jwks_for_kid`]). A set past its
-    /// TTL is never served. This is the one failure here that is the
-    /// *server's* fault, and the only one that maps to a 5xx. The payload
+    /// TTL is never served. It is no verdict on the token, so it is a 503
+    /// ([`AuthError::is_unavailable`]). The payload
     /// names the failure but never the JWKS URL, whose query string or
     /// userinfo may hold a credential: a `reqwest::Error` is rendered
     /// `without_url()`.
@@ -101,13 +101,39 @@ pub enum AuthError {
     /// [`crate::jwks`]).
     ///
     /// The issuer published that kid, so the defect is the issuer's, not the
-    /// token's: map it where [`AuthError::Jwks`] goes (a 5xx), as the house
+    /// token's: map it where [`AuthError::Jwks`] goes (a 503), as the house
     /// mappings do, so a broken key entry does not sign out every holder of
     /// a valid token. Like every variant it carries no kid, although this kid
     /// is the issuer's own value: log the reason, and find the key in the
     /// issuer's set.
     #[error("no key under the token's key id can verify RS256: {0}")]
     UnusableKey(UnusableReason),
+}
+
+impl AuthError {
+    /// Whether this says nothing about the token: the issuer's keys could not
+    /// be had, or the one the token names not yet, or cannot be used
+    /// ([`AuthError::Jwks`], [`AuthError::UnseenKid`],
+    /// [`AuthError::UnusableKey`]). Answer it with a `503`, so the client
+    /// keeps its token and retries; everything else is a verdict on the
+    /// token, a `401`.
+    ///
+    /// The one place that line is drawn: the `http` feature's mapping and
+    /// stridelabs-mcp's endpoint both ask it, and a consumer that maps
+    /// `AuthError` itself can.
+    pub fn is_unavailable(&self) -> bool {
+        // No wildcard: a new variant has to be put on one side or the other.
+        match self {
+            AuthError::Jwks(_) | AuthError::UnseenKid | AuthError::UnusableKey(_) => true,
+            AuthError::MissingToken
+            | AuthError::MalformedToken
+            | AuthError::MissingKid
+            | AuthError::UnknownKid
+            | AuthError::InvalidToken(_)
+            | AuthError::MissingEmail
+            | AuthError::MissingSubject => false,
+        }
+    }
 }
 
 /// Why no key under a kid can verify an RS256 signature
@@ -173,32 +199,31 @@ pub(crate) fn invalid_token(err: &jsonwebtoken::errors::Error) -> AuthError {
 
 /// Map an authentication failure onto the house HTTP error type.
 ///
-/// - [`AuthError::Jwks`] is a **server** failure: this service couldn't reach
-///   or parse the issuer's key set, which says nothing about the caller's
-///   token. It becomes `AppError::Internal`, so the detail is logged and the
-///   client gets a 500 with a fixed body. So does [`AuthError::UnseenKid`]:
-///   a refetch this service suppressed is no verdict on the token either.
-///   And so does [`AuthError::UnusableKey`]: a key the issuer published but
-///   nobody can verify with is the issuer's defect.
+/// - A failure that is no verdict on the token ([`AuthError::is_unavailable`]:
+///   this service couldn't get or use the issuer's keys) becomes
+///   `AppError::ServiceUnavailable`, so the detail is logged and the client
+///   gets a 503 with a fixed body: it keeps its token and retries. It is the
+///   status stridelabs-mcp's endpoint answers the same failure with.
 /// - Everything else becomes `AppError::Unauthorized` with a **single generic
-///   message**, deliberately not the specific reason. `AppError`'s contract is
-///   that a non-`Internal` payload is returned to the client verbatim, and
-///   telling a caller *which* check failed ("audience is not accepted" vs
-///   "signature is invalid") is a free oracle for anyone assembling a token.
-///   The specific `AuthError` is still available to the caller before the
-///   conversion, which is where it belongs: in a log line, not a response.
+///   message**, deliberately not the specific reason. That payload is
+///   returned to the client verbatim, and telling a caller *which* check
+///   failed ("audience is not accepted" vs "signature is invalid") is a free
+///   oracle for anyone assembling a token. The specific `AuthError` is still
+///   available to the caller before the conversion, which is where it
+///   belongs: in a log line, not a response.
 #[cfg(feature = "http")]
 impl From<AuthError> for stridelabs_http::AppError {
     fn from(err: AuthError) -> stridelabs_http::AppError {
-        match err {
-            AuthError::Jwks(detail) => {
-                stridelabs_http::AppError::Internal(anyhow::anyhow!("slauth JWKS: {detail}"))
-            }
-            AuthError::UnseenKid | AuthError::UnusableKey(_) => {
-                stridelabs_http::AppError::Internal(anyhow::anyhow!("slauth JWKS: {err}"))
-            }
-            _ => stridelabs_http::AppError::Unauthorized("invalid or missing credentials".into()),
+        if !err.is_unavailable() {
+            return stridelabs_http::AppError::Unauthorized(
+                "invalid or missing credentials".into(),
+            );
         }
+        let detail = match err {
+            AuthError::Jwks(detail) => detail,
+            err => err.to_string(),
+        };
+        stridelabs_http::AppError::ServiceUnavailable(anyhow::anyhow!("slauth JWKS: {detail}"))
     }
 }
 
@@ -209,48 +234,34 @@ mod http_tests {
 
     use super::*;
 
+    /// The status, and the detail the log line gets but the client does not.
     #[test]
-    fn jwks_failure_is_a_server_error() {
-        let app: AppError = AuthError::Jwks("endpoint returned 503".into()).into();
+    fn what_is_no_verdict_on_the_token_is_a_503_with_its_detail_kept_back() {
+        for (err, expected) in [
+            (
+                AuthError::Jwks("endpoint returned 503".into()),
+                "slauth JWKS: endpoint returned 503",
+            ),
+            (
+                AuthError::UnseenKid,
+                "slauth JWKS: token signed by a key not seen yet; refetch suppressed",
+            ),
+            (
+                AuthError::UnusableKey(UnusableReason::ModulusSize),
+                "slauth JWKS: no key under the token's key id can verify RS256: \
+                 its modulus is not 2048 to 8192 bits",
+            ),
+        ] {
+            assert!(err.is_unavailable(), "{expected}");
+            let app: AppError = err.into();
 
-        assert_eq!(app.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        assert!(
-            matches!(app, AppError::Internal(_)),
-            "a JWKS outage is this service's problem, not the caller's"
-        );
-    }
-
-    /// A suppressed refetch goes where `Jwks` goes: it is no verdict on the
-    /// token, and the client should not be told its key is unknown.
-    #[test]
-    fn an_unseen_kid_is_a_server_error_too() {
-        let app: AppError = AuthError::UnseenKid.into();
-
-        assert_eq!(app.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        let AppError::Internal(detail) = app else {
-            panic!("an unseen kid is Internal");
-        };
-        assert_eq!(
-            detail.to_string(),
-            "slauth JWKS: token signed by a key not seen yet; refetch suppressed"
-        );
-    }
-
-    /// An unusable published key goes where `Jwks` goes: the issuer's
-    /// defect, not the caller's token.
-    #[test]
-    fn an_unusable_key_is_a_server_error_too() {
-        let app: AppError = AuthError::UnusableKey(UnusableReason::ModulusSize).into();
-
-        assert_eq!(app.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        let AppError::Internal(detail) = app else {
-            panic!("an unusable key is Internal");
-        };
-        assert_eq!(
-            detail.to_string(),
-            "slauth JWKS: no key under the token's key id can verify RS256: \
-             its modulus is not 2048 to 8192 bits"
-        );
+            assert_eq!(app.status(), StatusCode::SERVICE_UNAVAILABLE, "{expected}");
+            assert!(!app.to_string().contains("JWKS"), "{app}");
+            let AppError::ServiceUnavailable(detail) = app else {
+                panic!("{expected}: not ServiceUnavailable");
+            };
+            assert_eq!(detail.to_string(), expected);
+        }
     }
 
     #[test]
@@ -267,6 +278,7 @@ mod http_tests {
 
         for err in cases {
             let reason = err.to_string();
+            assert!(!err.is_unavailable(), "{reason}");
             let app: AppError = err.into();
 
             assert_eq!(app.status(), StatusCode::UNAUTHORIZED, "{reason}");

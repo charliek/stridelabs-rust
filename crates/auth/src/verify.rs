@@ -1354,9 +1354,9 @@ fn fit_key(jwks: &JwkSet, kid: &str) -> Result<DecodingKey, AuthError> {
     // `alg: RSA-OAEP`, or a label jsonwebtoken 11 parses as
     // `UNKNOWN_ALGORITHM` where 9 rejected the whole set) would verify a
     // token naming its kid. A kid with no fit key is `UnknownKid` (401),
-    // not `Jwks` (500): there is no signature-verification key by that
+    // not `Jwks` (503): there is no signature-verification key by that
     // name, the same verdict as a kid missing from the set; and the kid is
-    // the caller's choice, so a 500 would let anyone raise this service's
+    // the caller's choice, so a 503 would let anyone raise this service's
     // error rate against an issuer that publishes encryption keys
     // alongside its signing keys. Keys sharing a kid are all considered,
     // so an encryption key listed first does not hide the signing key.
@@ -2755,7 +2755,7 @@ mod tests {
     /// The plan's C1 inheritance test: `for_issuer` builds its own
     /// [`JwksCache`], so its key set is never served past the TTL it was
     /// given. Inside the TTL the cached set verifies with the issuer down;
-    /// at the TTL, to the nanosecond, it is refused (`Jwks`, a 5xx at the
+    /// at the TTL, to the nanosecond, it is refused (`Jwks`, a 503 at the
     /// consumer), both by the refetch that fails and by the lookup right
     /// after it, inside the backoff that failure opened.
     #[tokio::test]
@@ -2796,7 +2796,7 @@ mod tests {
             #[cfg(feature = "http")]
             assert_eq!(
                 stridelabs_http::AppError::from(err).status(),
-                http::StatusCode::INTERNAL_SERVER_ERROR,
+                http::StatusCode::SERVICE_UNAVAILABLE,
                 "{attempt}"
             );
         }

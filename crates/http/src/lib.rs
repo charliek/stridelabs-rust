@@ -74,7 +74,8 @@
 //! purpose. It sits at the *application* boundary, not a library one — the
 //! thing on the other side of it is an axum handler whose failure modes are
 //! open-ended by nature, and whose detail is logged and then thrown away
-//! rather than matched on. `anyhow::Error` is the right type there, and
+//! rather than matched on ([`error::AppError::ServiceUnavailable`] likewise).
+//! `anyhow::Error` is the right type there, and
 //! `#[from]` is what makes `?` work across a handler's whole zoo of
 //! dependencies. This asymmetry is intentional; it is not an oversight to be
 //! "fixed".

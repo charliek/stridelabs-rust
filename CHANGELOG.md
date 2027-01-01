@@ -11,6 +11,46 @@ for a consumer's pin.
 
 ## [Unreleased]
 
+### A token whose key can't be had or used is a 503 on REST routes too (stridelabs-auth, stridelabs-http)
+
+**This changes a status that clients can see.** When the issuer's keys could
+not be had, or not used, a REST route on `From<AuthError> for AppError`
+(stridelabs-auth's `http` feature) answered **500** and an MCP endpoint on
+stridelabs-mcp **503**. Both are a **503** now: the token could not be judged,
+and a retry can succeed. One that was judged and is bad is a 401 at both, as it
+was.
+
+| Why there was no verdict on the token | `AuthError` | REST before | REST now | `/mcp`, unchanged |
+|---|---|---|---|---|
+| the key set can't be fetched or read, is empty, or ran out and could not be renewed; or, without `report_unusable_keys`, its key for the token can't be built | `Jwks` | 500 | 503 | 503 |
+| a key id not seen yet, within 30 s of the last fetch | `UnseenKid` | 500 | 503 | 503 |
+| a published key that can verify nothing, with `report_unusable_keys(true)` | `UnusableKey` | 500 | 503 | 503 |
+
+Without `report_unusable_keys`, most such published keys stay a 401 at both.
+
+The REST body is `{"error": {"message": "temporarily unavailable; retry shortly",
+"type": "Service Unavailable"}}`. The reason is logged, at ERROR as before, but
+the line's message is `service unavailable`, not `internal error`: move an alert
+or a log filter that reads it. Neither door sends a `Retry-After`.
+
+- **`AppError::ServiceUnavailable(anyhow::Error)`** is new: a 503 whose detail is
+  logged, and is in neither the body nor the `Display`. An exhaustive `match` on
+  `AppError` needs an arm for it, so the workspace version moves to 0.16.0.
+- **`AuthError::is_unavailable()`** is new: whether an error says nothing about
+  the token. Both doors ask it; an app with a mapping of its own can, in place of
+  its list of variants.
+
+**On taking this version**, an app that
+
+- **lets `?` turn an `AuthError` into an `AppError`** (sprig) answers 503 where it
+  answered 500. Move the tests, the docs and any check that expect the 500.
+- **converts with `AppError::from(AuthError)` and matches `AppError::Internal`**
+  (falconer) no longer gets there, and would send the body above in place of its
+  own answer and its `Retry-After`. Ask `AuthError::is_unavailable()` before
+  converting.
+- **maps `AuthError` itself** (cadence, glaux, lumen, parcel, slaudio, tapper), or
+  has only an MCP endpoint (imgmcp), answers as it did.
+
 ### The consumer check runs for slauth again
 
 `scripts/downstream-check.sh` looks for slauth's workspace in `backend/`, where it
