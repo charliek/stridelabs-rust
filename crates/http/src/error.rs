@@ -15,9 +15,9 @@
 //!   [`AppError::custom_client`], so app-specific 4xx statuses don't each
 //!   require a new variant here.
 //!
-//! See the crate-level docs for why [`AppError::Internal`] carries an
-//! `anyhow::Error` when every other crate in this workspace keeps `anyhow`
-//! out of its public API.
+//! See the crate-level docs for why [`AppError::Internal`] and
+//! [`AppError::ServiceUnavailable`] carry an `anyhow::Error` when every other
+//! crate in this workspace keeps `anyhow` out of its public API.
 
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -27,8 +27,8 @@ use serde_json::json;
 /// An error on its way out of an axum handler.
 ///
 /// Every variant's payload **is shown to the client verbatim** except
-/// [`AppError::Internal`], whose detail is logged and replaced with a fixed
-/// string. Treat the `String` in the other variants as a public,
+/// [`AppError::Internal`]'s and [`AppError::ServiceUnavailable`]'s, whose
+/// detail is logged and replaced with a fixed string. Treat the `String` in the other variants as a public,
 /// user-readable sentence, never as a place to stash a diagnostic.
 #[derive(Debug, thiserror::Error)]
 pub enum AppError {
@@ -59,10 +59,20 @@ pub enum AppError {
     #[error("{message}")]
     #[non_exhaustive]
     Custom { status: StatusCode, message: String },
+    /// Something this service depends on could not answer just now: the
+    /// request is not at fault, and the same one may succeed shortly. The
+    /// detail is logged, never returned; unlike [`AppError::Internal`]'s it is
+    /// not in the `Display` either, so a caller that renders an error it does
+    /// not know cannot show it to a client. It is the error's `source`.
+    #[error("{SERVICE_UNAVAILABLE_MESSAGE}")]
+    ServiceUnavailable(#[source] anyhow::Error),
     /// Unexpected server-side failure. The detail is logged, never returned.
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
 }
+
+/// All that a client is told of an [`AppError::ServiceUnavailable`].
+const SERVICE_UNAVAILABLE_MESSAGE: &str = "temporarily unavailable; retry shortly";
 
 impl AppError {
     /// Build a client error (4xx) with a caller-chosen status.
@@ -121,6 +131,7 @@ impl AppError {
             AppError::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
             AppError::BadGateway(_) => StatusCode::BAD_GATEWAY,
             AppError::Custom { status, .. } => *status,
+            AppError::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             AppError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -227,8 +238,12 @@ impl AppError {
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         let status = self.status();
-        // Internal errors are logged in full but never leaked to the client.
+        // Server-side detail is logged in full but never leaked to the client.
         let message = match &self {
+            AppError::ServiceUnavailable(err) => {
+                tracing::error!(error = ?err, "service unavailable");
+                self.to_string()
+            }
             AppError::Internal(err) => {
                 tracing::error!(error = ?err, "internal error");
                 "internal server error".to_string()
@@ -292,6 +307,10 @@ mod tests {
                 StatusCode::PAYMENT_REQUIRED,
             ),
             (
+                AppError::ServiceUnavailable(anyhow::anyhow!("x")),
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            (
                 AppError::Internal(anyhow::anyhow!("x")),
                 StatusCode::INTERNAL_SERVER_ERROR,
             ),
@@ -310,6 +329,7 @@ mod tests {
         for err in [
             AppError::NotFound("x".into()),
             AppError::custom_client(StatusCode::LOCKED, "x"),
+            AppError::ServiceUnavailable(anyhow::anyhow!("x")),
             AppError::Internal(anyhow::anyhow!("x")),
         ] {
             let expected = err.status();
@@ -355,6 +375,27 @@ mod tests {
         assert!(
             !body.to_string().contains("hunter2"),
             "the anyhow detail must not reach the client"
+        );
+    }
+
+    /// The detail is out of the `Display` too, which is what code that
+    /// predates the variant renders; it stays reachable as the source.
+    #[tokio::test]
+    async fn service_unavailable_detail_is_redacted() {
+        let err = AppError::ServiceUnavailable(anyhow::anyhow!("no answer from hunter2"));
+        let source = std::error::Error::source(&err).expect("the detail");
+        assert_eq!(source.to_string(), "no answer from hunter2");
+        assert_eq!(err.to_string(), "temporarily unavailable; retry shortly");
+
+        let (status, body) = respond(err).await;
+
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            body,
+            json!({"error": {
+                "message": "temporarily unavailable; retry shortly",
+                "type": "Service Unavailable",
+            }})
         );
     }
 

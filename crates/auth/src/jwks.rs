@@ -1161,7 +1161,7 @@ impl Inner {
         // Every `reqwest::Error` is rendered `without_url()`: its `Display`
         // otherwise ends " for url (…)", query string included (reqwest moves
         // only userinfo out, into an `Authorization` header), and
-        // `AuthError::Jwks` lands in logs — the `http` feature's 500 logs it
+        // `AuthError::Jwks` lands in logs — the `http` feature's 503 logs it
         // in full. A JWKS URL is configuration, and configuration can carry a
         // token. The operator knows which issuer they configured.
         let mut request = self.http.get(&self.jwks_url).timeout(timeout);

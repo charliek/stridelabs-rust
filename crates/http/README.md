@@ -112,8 +112,9 @@ Every error renders as the same body:
   status that has none).
 - `message` is the variant's payload **verbatim** — treat it as a public,
   user-readable sentence.
-- Except for `Internal`, whose `anyhow::Error` is logged at `error!` level
-  and replaced with the fixed string `"internal server error"`. Server-side
+- Except for `Internal` and `ServiceUnavailable`, whose `anyhow::Error` is
+  logged at `error!` level and replaced with a fixed string, `"internal server
+  error"` or `"temporarily unavailable; retry shortly"`. Server-side
   detail never reaches a client.
 
 | Variant | Status |
@@ -126,7 +127,14 @@ Every error renders as the same body:
 | `TooManyRequests` | 429 |
 | `BadGateway` | 502 |
 | `Custom { status, .. }` | caller-chosen (4xx) |
+| `ServiceUnavailable` | 503 |
 | `Internal` | 500 |
+
+`ServiceUnavailable` is for something this service depends on that could not
+answer just now, where the same request may succeed shortly: stridelabs-auth's
+`http` feature makes one of a token whose key could not be had. Its `Display`
+is the fixed string too (the detail is its `source`), so an app's own mapping
+that renders errors it does not know cannot leak it.
 
 `AppError::status()` is public, so a consumer can classify an error (metrics
 label, log field) without rendering it.
@@ -164,7 +172,7 @@ way to build one from outside this crate.
 
 The workspace convention is typed (`thiserror`) errors, no `anyhow`, in
 library APIs. `AppError::Internal(#[from] anyhow::Error)` is the documented
-exception: it sits at the *application* boundary, where failure modes are
+exception, and `ServiceUnavailable` carries one for the same reason: it sits at the *application* boundary, where failure modes are
 open-ended by nature and the detail is logged and discarded rather than
 matched on, and `#[from]` is what makes `?` work across a handler's whole zoo
 of dependencies. The asymmetry with `stridelabs-config`'s typed errors is

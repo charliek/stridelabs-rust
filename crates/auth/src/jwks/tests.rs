@@ -2354,7 +2354,7 @@ async fn a_jwks_failure_never_renders_url_material() {
         assert!(matches!(err, AuthError::Jwks(_)), "{name}: {err}");
         assert_no_canary(&format!("{err} / {err:?}"), name);
         #[cfg(feature = "http")]
-        assert_no_canary(&http_log::logged_as_500(err), name);
+        assert_no_canary(&http_log::logged_as_503(err), name);
     }
 }
 
@@ -2403,7 +2403,8 @@ fn debug_never_renders_url_material() {
 }
 
 /// The `http` feature's log line: `From<AuthError> for AppError` makes a
-/// JWKS failure `AppError::Internal`, whose `IntoResponse` logs it in full.
+/// JWKS failure `AppError::ServiceUnavailable`, whose `IntoResponse` logs it in
+/// full.
 #[cfg(feature = "http")]
 mod http_log {
     use std::sync::{Arc, Mutex};
@@ -2435,14 +2436,17 @@ mod http_log {
         }
     }
 
-    /// Everything logged while `err` is rendered as the 500 it becomes.
+    /// Everything logged while `err` is rendered as the 503 it becomes.
     /// A thread-local subscriber (`with_default`), so tests running in
     /// parallel never write into each other's capture.
-    pub(super) fn logged_as_500(err: AuthError) -> String {
+    pub(super) fn logged_as_503(err: AuthError) -> String {
         let app: stridelabs_http::AppError = err.into();
-        // `AppError::Internal` is `#[error(transparent)]`, so this is the
-        // JWKS detail exactly as the line carries it.
-        let expected = app.to_string();
+        // The JWKS detail exactly as the line carries it. (Any `err` but a
+        // JWKS failure becomes a 401, which logs nothing, and fails here.)
+        let stridelabs_http::AppError::ServiceUnavailable(detail) = &app else {
+            panic!("not a JWKS failure: {app}");
+        };
+        let expected = detail.to_string();
         let sink = LogSink::default();
         let subscriber = tracing_subscriber::fmt()
             .with_writer(sink.clone())
@@ -2452,12 +2456,10 @@ mod http_log {
 
         let logs =
             String::from_utf8(sink.0.lock().expect("log sink").clone()).expect("utf-8 log output");
-        // Absence proves nothing unless the line was captured, detail and
-        // all. (Any `err` but a JWKS failure becomes a 401, logs nothing,
-        // and fails here too.)
+        // Absence proves nothing unless the line was captured, detail and all.
         assert!(
-            logs.contains("internal error") && logs.contains(&expected),
-            "the 500's log line was not captured with its detail: {logs}"
+            logs.contains("service unavailable") && logs.contains(&expected),
+            "the 503's log line was not captured with its detail: {logs}"
         );
         logs
     }

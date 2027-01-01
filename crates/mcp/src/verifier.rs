@@ -92,19 +92,17 @@ impl VerifyError {
     }
 }
 
-/// [`AuthError::Jwks`] is the server's outage, [`AuthError::UnseenKid`] a
-/// refetch the server suppressed, and [`AuthError::UnusableKey`] (only from
-/// a cache that reports unusable keys) the issuer's broken key, so all three
-/// are `Unavailable`; everything else is a verdict on the token.
-/// `AuthError`'s messages are already redaction-safe (fixed phrases,
-/// URL-free, no kid), so they are kept.
+/// What is no verdict on the token ([`AuthError::is_unavailable`]: an outage,
+/// a refetch the server suppressed, the issuer's broken key) is `Unavailable`;
+/// everything else is `Invalid`. `AuthError`'s messages are already
+/// redaction-safe (fixed phrases, URL-free, no kid), so they are kept.
 impl From<AuthError> for VerifyError {
     fn from(err: AuthError) -> VerifyError {
-        match err {
-            AuthError::Jwks(_) | AuthError::UnseenKid | AuthError::UnusableKey(_) => {
-                VerifyError::Unavailable(err.to_string().into())
-            }
-            _ => VerifyError::Invalid(err.to_string().into()),
+        let reason = err.to_string();
+        if err.is_unavailable() {
+            VerifyError::unavailable(reason)
+        } else {
+            VerifyError::invalid(reason)
         }
     }
 }
