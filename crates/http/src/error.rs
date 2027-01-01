@@ -82,7 +82,8 @@ impl AppError {
     /// errors: a 5xx message would be leaking server-side detail, exactly
     /// what [`AppError::Internal`]'s redaction exists to prevent. Server
     /// failures go through `AppError::Internal` (or `?` on an
-    /// `anyhow::Result`), which logs the cause and returns a fixed string.
+    /// `anyhow::Result`) or `AppError::ServiceUnavailable`, which log the
+    /// cause and return a fixed string.
     ///
     /// The restriction is a `debug_assert!`: debug and test builds panic on a
     /// non-4xx status, release builds pass it through. That is a deliberate
@@ -107,8 +108,8 @@ impl AppError {
         debug_assert!(
             status.is_client_error(),
             "AppError::custom_client is for 4xx statuses (got {status}); \
-             server errors must go through AppError::Internal so their \
-             detail is redacted"
+             server errors must go through AppError::Internal or \
+             AppError::ServiceUnavailable so their detail is redacted"
         );
         AppError::Custom {
             status,
@@ -161,7 +162,8 @@ impl AppError {
     /// and the error's *classification* — never the error — in the log.
     ///
     /// [`AppError::BadGateway`]'s payload is returned to the client verbatim
-    /// (only [`AppError::Internal`] is redacted), and `reqwest::Error`'s
+    /// (only [`AppError::Internal`]'s and [`AppError::ServiceUnavailable`]'s
+    /// are redacted), and `reqwest::Error`'s
     /// `Display` ends with `" for url ({url})"` — host, port, path and query
     /// string. So the obvious line,
     /// `AppError::BadGateway(format!("upstream: {e}"))`, hands the caller the

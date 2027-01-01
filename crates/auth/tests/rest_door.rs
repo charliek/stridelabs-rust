@@ -67,7 +67,8 @@ async fn assert_refused(
     let response = route(verifier, token).await;
 
     assert_eq!(response.status(), status, "{case}");
-    // Neither door sends one; adding it is a change to both.
+    // No door sends the first: adding it is a change to both. The second is
+    // the MCP endpoint's alone, on its 401s.
     for header in [RETRY_AFTER, WWW_AUTHENTICATE] {
         assert!(
             response.headers().get(&header).is_none(),

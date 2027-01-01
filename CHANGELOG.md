@@ -16,8 +16,9 @@ for a consumer's pin.
 **This changes a status that clients can see.** When the issuer's keys could
 not be had, or not used, a REST route on `From<AuthError> for AppError`
 (stridelabs-auth's `http` feature) answered **500** and an MCP endpoint on
-stridelabs-mcp **503**. Both are a **503** now: nothing is wrong with the token,
-and a retry can succeed. A bad token is a 401 at both, as it was.
+stridelabs-mcp **503**. Both are a **503** now: the token could not be judged,
+and a retry can succeed. One that was judged and is bad is a 401 at both, as it
+was.
 
 | Why there was no verdict on the token | `AuthError` | REST before | REST now | `/mcp`, unchanged |
 |---|---|---|---|---|
