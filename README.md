@@ -168,7 +168,9 @@ crate. It finds each consumer's checkout next to this one or under
 `~/projects` (`DOWNSTREAM_PROJECTS` and `DOWNSTREAM_<NAME>_REPO` override), and
 keeps its archives and target dirs under
 `${XDG_CACHE_HOME:-~/.cache}/stridelabs-downstream` (`DOWNSTREAM_SCRATCH`
-overrides); the script's header lists each consumer's services and variables.
+overrides). A target dir is several GB, so each run first removes those created
+more than 7 days ago (`DOWNSTREAM_CACHE_DAYS`). The script's header lists each
+consumer's services and variables.
 slaudio's Rust port lives on its `rust-port` branch, so pass
 `DOWNSTREAM_SLAUDIO_REF=origin/rust-port` (an `all <ref>` run otherwise reports
 slaudio NOT RUN). lumen (informational) is not given a ref automatically: pass `origin/main`
