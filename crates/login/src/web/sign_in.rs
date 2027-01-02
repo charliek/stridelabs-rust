@@ -406,7 +406,9 @@ impl WebSignIn {
             keys = keys.with_app_name(name);
         }
         let audience = Aud::Required(self.client.client_id.clone());
-        let checks = ClaimChecks::new(&self.client.issuer, audience).with_string_issuer(true);
+        let checks = ClaimChecks::new(&self.client.issuer, audience)
+            .with_string_issuer(true)
+            .with_algorithms(self.client.id_token_algorithms.iter().copied());
         Verifier::with_cache(checks, keys)
     }
 

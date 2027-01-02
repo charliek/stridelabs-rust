@@ -971,9 +971,17 @@ the identity, `expires_at` (Unix seconds, if the PAT expires) and `scope`.
 
 `AssertionSigner` alone (feature `client-assertion`) signs for any slauth
 endpoint that takes a client assertion: `signer.sign()?.form_params()` are the
-two form fields. It takes an unencrypted PKCS#8 key, Ed25519 or P-256, and
-signs with aws-lc-rs. No error or `Debug` here holds the key, an assertion or
-the token.
+two form fields. It takes an unencrypted PKCS#8 key, Ed25519, P-256 or
+ML-DSA-44, and signs with aws-lc-rs. No error or `Debug` here holds the key, an
+assertion or the token.
+
+**The key decides the algorithm**, so moving an app to ML-DSA-44 is a new key and
+no code: register its public half at a slauth that takes such keys, then give the
+app the new PEM. A version of this crate from before ML-DSA-44 client keys refuses
+that PEM at startup (`UnsupportedKey`), so going back to one means going back to
+the old key too. The PEM holds the key's seed (RFC 9881), as `slauth admin
+client-key new` writes it; one with the expanded key beside the seed, as OpenSSL
+writes, or alone, reads too. An assertion is about 3.6 KB, in the body of a form.
 
 ## Personal access tokens
 
@@ -1087,6 +1095,10 @@ it against its reference server.
 `tests/live_issuer_ml_dsa.rs` is a target of its own, since it needs an issuer
 that signs access tokens with ML-DSA-44: the same variables for the issuer, the
 audience, the subject and the email, and `STRIDELABS_TEST_ML_DSA_ACCESS_TOKEN`.
+
+`tests/live_issuer_ml_dsa_assertion.rs` is another (feature `client-assertion`):
+it needs an issuer with a client whose registered key is an ML-DSA-44 one, and
+signs nobody in. Its header lists the variables.
 
 ## Not included
 

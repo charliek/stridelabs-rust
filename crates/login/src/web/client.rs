@@ -1,7 +1,7 @@
 //! Who the app is at one provider.
 
 use reqwest::RequestBuilder;
-use stridelabs_auth::{AppName, AssertionSigner, ClientAssertion};
+use stridelabs_auth::{AppName, AssertionSigner, ClientAssertion, SigningAlgorithm};
 use url::{form_urlencoded, Url};
 
 use crate::config::{self, ConfigError};
@@ -46,6 +46,7 @@ pub struct WebClient {
     pub(super) auth: ClientAuth,
     pub(super) userinfo: bool,
     pub(super) app_name: Option<AppName>,
+    pub(super) id_token_algorithms: Vec<SigningAlgorithm>,
 }
 
 impl WebClient {
@@ -67,6 +68,7 @@ impl WebClient {
             auth: ClientAuth::Public,
             userinfo: false,
             app_name: None,
+            id_token_algorithms: vec![SigningAlgorithm::Rs256],
         };
         config::issuer(&client.issuer)?;
         config::client_id(&client.client_id)?;
@@ -123,6 +125,30 @@ impl WebClient {
     pub fn with_app_name(mut self, name: &AppName) -> Self {
         self.app_name = Some(name.clone());
         self
+    }
+
+    /// The algorithms the provider may sign this client's ID tokens with, in
+    /// place of RS256 alone, the default. An empty list, which would refuse
+    /// every sign-in, is refused here.
+    ///
+    /// The provider's published key says which algorithm it is for, never the
+    /// token: each is checked under a key of its own kind
+    /// ([`ClaimChecks::with_algorithms`](stridelabs_auth::ClaimChecks::with_algorithms)).
+    /// Every other check is the same for all of them.
+    ///
+    /// Name a new algorithm here, and release it, **before** the provider
+    /// signs this client's ID tokens with it: one in an algorithm that isn't
+    /// named fails the sign-in. The provider's discovery document is not
+    /// asked which it uses.
+    pub fn with_id_token_algorithms(
+        mut self,
+        algorithms: impl IntoIterator<Item = SigningAlgorithm>,
+    ) -> Result<Self, ConfigError> {
+        self.id_token_algorithms = algorithms.into_iter().collect();
+        if self.id_token_algorithms.is_empty() {
+            return Err(ConfigError::IdTokenAlgorithms);
+        }
+        Ok(self)
     }
 
     pub fn issuer(&self) -> &str {
@@ -243,7 +269,11 @@ mod tests {
         let app = "https://app.example/cb";
         assert_eq!(new(app, "email"), Err(ConfigError::Scope));
         let client = WebClient::new("https://auth.example", "app", app, "openid").unwrap();
-        let empty = client.with_auth(ClientAuth::Secret(Secret::new("")));
+        let empty = client
+            .clone()
+            .with_auth(ClientAuth::Secret(Secret::new("")));
         assert_eq!(empty.map(|_| ()), Err(ConfigError::ClientSecret));
+        let none = client.with_id_token_algorithms([]);
+        assert_eq!(none.map(|_| ()), Err(ConfigError::IdTokenAlgorithms));
     }
 }

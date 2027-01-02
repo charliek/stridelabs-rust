@@ -25,6 +25,9 @@ pub enum ConfigError {
     ClientKey { client_id: String, issuer: String },
     #[error("the client secret is empty")]
     ClientSecret,
+    /// No ID token could be accepted.
+    #[error("the list of ID token algorithms is empty")]
+    IdTokenAlgorithms,
 }
 
 pub(crate) fn issuer(issuer: &str) -> Result<(), ConfigError> {

@@ -11,6 +11,38 @@ for a consumer's pin.
 
 ## [Unreleased]
 
+### ML-DSA-44 for an app's own key, and for ID tokens (stridelabs-auth, stridelabs-login)
+
+An app can prove who it is to slauth with an ML-DSA-44 key, and accept ID tokens
+signed with that algorithm (FIPS 204, a post-quantum signature; RFC 9964 in
+tokens). **Nothing changes for an app that does neither.** An Ed25519 or P-256 key
+signs as it did, and an ID token must still be RS256. The workspace version moves
+to 0.17.0.
+
+- **`AssertionSigner`** takes an ML-DSA-44 key beside the other two, from the PKCS#8
+  PEM that `slauth admin client-key new` writes. The key decides the algorithm, so
+  an app changes its key and no code. `AssertionAlgorithm::MlDsa44` is new, and
+  `thumbprint()` covers it (RFC 9964, section 6). ML-DSA-65 and -87 keys are
+  refused, and the text of `AssertionSignerError::UnsupportedKey` names all three
+  kinds.
+- **`WebClient::with_id_token_algorithms`** names the algorithms that a provider may
+  sign the app's ID tokens with. RS256 alone is the default. Each token is checked
+  under a published key of its own kind, never the other's, and every other check is
+  the same. An empty list is `ConfigError::IdTokenAlgorithms`.
+
+For an app that moves:
+
+- **Release the version that accepts both before the provider changes anything**:
+  an ID token in an algorithm the app didn't name fails the sign-in.
+- **An earlier version refuses an ML-DSA-44 key at startup.** To go back to one, put
+  the old key back too.
+- An ML-DSA-44 ID token is 3,891 bytes for a typical person. Kept in a cookie as the
+  hint for signing out, it fits, with about 115 bytes to spare; an app with a
+  smaller limit of its own should take `Cookie::set`'s instead.
+
+No crate joins the graph, and no feature is new: aws-lc-rs, which signs the other
+assertions, signs these.
+
 ## [0.16.0] - 2027-01-01
 
 ### A token whose key can't be had or used is a 503 on REST routes too (stridelabs-auth, stridelabs-http)

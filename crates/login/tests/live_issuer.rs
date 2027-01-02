@@ -13,8 +13,9 @@
 //! - `STRIDELABS_TEST_CLI_CLIENT`, `…_CLI_SCOPE` and `…_CLI_RESOURCE`: a
 //!   native client, such as `falconer-cli`;
 //! - `STRIDELABS_TEST_WEB_CLIENT`, `…_WEB_REDIRECT` and `…_WEB_KEY` (the path
-//!   of a PKCS#8 PEM): a client that signs, such as the `sltemplate-web` of
-//!   slauth's fixtures.
+//!   of a PKCS#8 PEM, of any kind that the issuer has registered for it,
+//!   ML-DSA-44 included): a client that signs, such as the `sltemplate-web` of
+//!   slauth's fixtures. Its ID tokens may be signed with RS256 or ML-DSA-44.
 //!
 //! And one more, of its own:
 //!
@@ -45,7 +46,7 @@ use reqwest::redirect::Policy;
 use reqwest::{Method, StatusCode};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use stridelabs_auth::AssertionSigner;
+use stridelabs_auth::{AssertionSigner, SigningAlgorithm};
 use stridelabs_login::cli::{
     begin_device, begin_pasted, sign_in, sign_in_or_stop, ClientConfig, Clock, DeviceError,
     ListenerOptions, LoginFile, Pages, PendingDevice, Replaced, Session, SessionError, SignInError,
@@ -374,6 +375,8 @@ async fn a_server_signs_a_browser_in() {
     let client = WebClient::new(issuer, client_id, required("WEB_REDIRECT"), "openid email")
         .unwrap()
         .with_auth(ClientAuth::Assertion(key))
+        .unwrap()
+        .with_id_token_algorithms([SigningAlgorithm::Rs256, SigningAlgorithm::MlDsa44])
         .unwrap()
         // The reference server leaves the email out of the ID token.
         .with_userinfo();
