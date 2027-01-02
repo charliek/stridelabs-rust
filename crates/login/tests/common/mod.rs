@@ -19,7 +19,7 @@ use base64::Engine;
 use futures_util::stream;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use stridelabs_auth::test_support::TestKey;
+use stridelabs_auth::test_support::{MlDsaTestKey, TestKey};
 use tokio::sync::Notify;
 use url::{form_urlencoded, Url};
 
@@ -75,6 +75,9 @@ pub struct World {
     pub document: Value,
     /// Laid over the claims of each ID token.
     pub claims: Value,
+    /// Sign ID tokens with ML-DSA-44, not RS256. Both keys are published
+    /// whichever it is, as slauth's are.
+    pub ml_dsa: bool,
     /// Laid over each token answer.
     pub tokens: Value,
     /// Laid over each device authorization answer.
@@ -280,8 +283,13 @@ impl Issuer {
         if let Some(nonce) = nonce {
             claims["nonce"] = json!(nonce);
         }
-        lay_over(&mut claims, &self.world().claims);
-        TestKey::primary().mint(&claims)
+        let world = self.world();
+        lay_over(&mut claims, &world.claims);
+        if world.ml_dsa {
+            MlDsaTestKey::primary().mint_with_typ(Some("JWT"), &claims)
+        } else {
+            TestKey::primary().mint(&claims)
+        }
     }
 }
 
@@ -577,7 +585,8 @@ async fn poll(issuer: &Issuer, form: &Form) -> Result<Value, &'static str> {
 async fn jwks(State(issuer): State<Issuer>, headers: HeaderMap) -> Response {
     issuer.log("/jwks", &headers, "");
     let json = [(header::CONTENT_TYPE, "application/json")];
-    (json, TestKey::primary().jwks_json()).into_response()
+    let keys = MlDsaTestKey::primary().jwks_json_with(TestKey::primary());
+    (json, keys).into_response()
 }
 
 async fn userinfo(State(issuer): State<Issuer>, request: Request) -> Response {

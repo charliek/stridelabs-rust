@@ -121,3 +121,9 @@ required-features = ["test-support"]
 [[test]]
 name = "live_issuer_ml_dsa"
 required-features = ["test-support"]
+
+# The same against an issuer with a client whose key is an ML-DSA-44 one: a
+# target of its own for the same reason.
+[[test]]
+name = "live_issuer_ml_dsa_assertion"
+required-features = ["client-assertion"]

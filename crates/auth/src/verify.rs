@@ -61,8 +61,7 @@ const NOT_AN_ACCESS_TOKEN_TYPE: &str = "token type is not accepted";
 /// deserialize badly.
 const CLAIMS_MALFORMED: &str = "claims are malformed";
 
-/// An algorithm an access token may be signed with
-/// ([`ClaimChecks::with_algorithms`]).
+/// An algorithm a token may be signed with ([`ClaimChecks::with_algorithms`]).
 ///
 /// `#[non_exhaustive]`: another can join without breaking a consumer's
 /// `match`.

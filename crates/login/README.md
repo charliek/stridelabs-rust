@@ -383,8 +383,8 @@ let next = &pending.data().next;
 `finish` checks, in this order: the provider that the sign-in was begun at,
 `state`, its age (ten minutes), the issuer that the callback names (RFC 9207),
 then it exchanges the code once with PKCE and checks the ID token: signature
-(RS256), issuer, audience and authorized party, expiry, `iat`, `nonce`, and
-that it names somebody.
+(RS256, unless the app names others, below), issuer, audience and authorized
+party, expiry, `iat`, `nonce`, and that it names somebody.
 
 - **What it doesn't decide:** whether this person may use the app. An email is
   the provider's word only when `email_verified` is true; `subject` with the
@@ -398,11 +398,23 @@ that it names somebody.
   `Cookie::set` refuses more. `local_path` lets through up to 2048 bytes, which
   can grow past that once written as JSON and base64, a path full of quotes
   above all. Then begin again with `/` as the path.
+  An ID token kept as the hint for signing out fits too: one signed with
+  ML-DSA-44 is about 3,900 bytes, which leaves about 115. With a long name or
+  address it doesn't fit. Then keep none, and give `end_session_url` no hint: the
+  provider may ask the person before it signs them out.
 - **Plain http** is for `localhost` and loopback addresses alone. A name under
   it, such as `app.localhost`, is refused as an issuer.
+- **ID tokens signed with ML-DSA-44** are refused until the app names the
+  algorithm:
+  `.with_id_token_algorithms([SigningAlgorithm::Rs256, SigningAlgorithm::MlDsa44])?`
+  on the `WebClient` (`stridelabs_auth::SigningAlgorithm`). Release that before
+  the provider starts to use it. Each is checked under a published key of its own
+  kind, and everything else the same way. An `at_hash`, which is optional in this
+  flow, is not read, whatever the algorithm: both tokens come in one answer.
 - **The client's key.** An assertion names the issuer as its audience. slauth
   wants that; a provider that wants its token address there, as Okta does,
-  refuses it, and needs a client secret.
+  refuses it, and needs a client secret. The key may be Ed25519, P-256 or
+  ML-DSA-44; it decides the algorithm.
 - **With more than one provider, a redirect address each**, registered there,
   unless every one of them sends `iss` (RFC 9207). Otherwise one of them can
   have another's code sent to itself (RFC 9700, 4.4). The callback route of a

@@ -11,8 +11,8 @@ use common::{client, unix_now, Fault, Issuer, CLIENT, RESOURCE};
 use http::header::{HeaderMap, COOKIE};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use stridelabs_auth::test_support::TestKey;
-use stridelabs_auth::AssertionSigner;
+use stridelabs_auth::test_support::{MlDsaTestKey, TestKey};
+use stridelabs_auth::{AssertionSigner, SigningAlgorithm};
 use stridelabs_login::web::{
     ClientAuth, Cookie, CookieError, CookieKey, PendingLogin, WebClient, WebError, WebSignIn,
     WebSignedIn,
@@ -45,6 +45,11 @@ fn web_client(issuer: &Issuer) -> WebClient {
 
 fn sign_in_at(issuer: &Issuer) -> WebSignIn {
     WebSignIn::new(web_client(issuer), client())
+}
+
+fn sign_in_accepting(issuer: &Issuer, algorithms: &[SigningAlgorithm]) -> WebSignIn {
+    let named = web_client(issuer).with_id_token_algorithms(algorithms.iter().copied());
+    WebSignIn::new(named.unwrap(), client())
 }
 
 /// Out to the provider and back again, as a browser does it.
@@ -252,8 +257,149 @@ async fn a_document_that_is_broken_anywhere_is_none() {
     web.begin((), None).await.unwrap();
 }
 
+/// A sign-in that ends in the ID token `mint` makes of sound claims.
+async fn finish_with(
+    issuer: &Issuer,
+    web: &WebSignIn,
+    mint: impl FnOnce(Value) -> String,
+) -> Result<WebSignedIn, WebError> {
+    let (address, pending) = web.begin((), None).await?;
+    let back = issuer.browse(address.expose()).await;
+    let now = unix_now();
+    let id_token = mint(json!({
+        "iss": issuer.url, "aud": CLIENT, "sub": "u", "iat": now, "exp": now + 60,
+        "nonce": serde_json::to_value(&pending).unwrap()["n"],
+    }));
+    issuer.world().tokens = json!({ "id_token": id_token });
+    web.finish(&pending, back.query().unwrap()).await
+}
+
+#[tokio::test]
+async fn an_id_token_is_signed_with_an_algorithm_the_app_named() {
+    use SigningAlgorithm::{MlDsa44, Rs256};
+    let issuer = Issuer::start().await;
+    // Optional, and not read here: whatever it says, for either algorithm.
+    issuer.world().claims = json!({ "at_hash": "not-the-hash" });
+    for (web, rs256, ml_dsa_44) in [
+        (sign_in_at(&issuer), true, false),
+        (sign_in_accepting(&issuer, &[Rs256]), true, false),
+        (sign_in_accepting(&issuer, &[MlDsa44, Rs256]), true, true),
+        (sign_in_accepting(&issuer, &[MlDsa44]), false, true),
+    ] {
+        for (ml_dsa, taken) in [(false, rs256), (true, ml_dsa_44)] {
+            issuer.world().ml_dsa = ml_dsa;
+            let finished = there_and_back(&issuer, &web).await;
+            match finished {
+                Ok(signed_in) if taken => assert_eq!(signed_in.identity.subject, "u-ada"),
+                Err(WebError::IdToken(_)) if !taken => {}
+                other => panic!("{web:?}, ML-DSA-44 {ml_dsa}: {other:?}"),
+            }
+        }
+    }
+}
+
+/// With both algorithms accepted, the published key still says which one it is
+/// for, and a token can't make it serve as the other.
+#[tokio::test]
+async fn a_key_vouches_for_its_own_algorithm_alone() {
+    let issuer = Issuer::start().await;
+    let web = sign_in_accepting(
+        &issuer,
+        &[SigningAlgorithm::Rs256, SigningAlgorithm::MlDsa44],
+    );
+    let (rsa, ml_dsa) = (TestKey::primary(), MlDsaTestKey::primary());
+    let jwt = Some("JWT");
+    let called_rs256 = |claims: &Value| {
+        let header = json!({ "alg": "RS256", "typ": "JWT", "kid": ml_dsa.kid() });
+        ml_dsa.mint_raw(&header.to_string(), claims.to_string().as_bytes())
+    };
+    let changed = |claims: &Value| {
+        let mut token = ml_dsa.mint_with_typ(jwt, claims).into_bytes();
+        let at = token.len() - 9;
+        token[at] = if token[at] == b'A' { b'B' } else { b'A' };
+        String::from_utf8(token).unwrap()
+    };
+    let another = MlDsaTestKey::secondary();
+    let (algorithm, signature) = ("algorithm is not accepted", "signature is invalid");
+    type Mint<'a> = &'a dyn Fn(&Value) -> String;
+    let cases: [(&str, Mint<'_>, Option<&str>); 7] = [
+        ("RS256", &|c| rsa.mint(c), None),
+        ("ML-DSA-44", &|c| ml_dsa.mint_with_typ(jwt, c), None),
+        (
+            "RS256, naming the ML-DSA-44 key",
+            &|c| rsa.mint_with_kid(ml_dsa.kid(), c),
+            Some(algorithm),
+        ),
+        (
+            "the ML-DSA-44 key's signature, called RS256",
+            &called_rs256,
+            Some(algorithm),
+        ),
+        (
+            "ML-DSA-44, naming the RSA key",
+            &|c| ml_dsa.mint_with_kid_and_typ(rsa.kid(), jwt, c),
+            Some(algorithm),
+        ),
+        (
+            "another ML-DSA-44 key under the published one's name",
+            &|c| another.mint_with_kid_and_typ(ml_dsa.kid(), jwt, c),
+            Some(signature),
+        ),
+        ("a changed signature", &changed, Some(signature)),
+    ];
+    for (case, mint, refusal) in cases {
+        match (
+            finish_with(&issuer, &web, |claims| mint(&claims)).await,
+            refusal,
+        ) {
+            (Ok(_), None) => {}
+            (Err(WebError::IdToken(said)), Some(why)) => {
+                assert!(said.contains(why), "{case}: {said}")
+            }
+            (other, _) => panic!("{case}: {other:?}"),
+        }
+    }
+    // Nor does any of them have the keys fetched again.
+    assert_eq!(issuer.world().count("/jwks"), 1);
+}
+
+/// As slauth writes one: for an API, and with no nonce. An app whose API goes
+/// by its client's name has only the second between the two.
+#[tokio::test]
+async fn an_access_token_is_no_id_token() {
+    let issuer = Issuer::start().await;
+    let web = sign_in_accepting(
+        &issuer,
+        &[SigningAlgorithm::Rs256, SigningAlgorithm::MlDsa44],
+    );
+    for (audience, why) in [
+        (RESOURCE, "audience is not accepted"),
+        (CLIENT, "it belongs to another sign-in"),
+    ] {
+        for ml_dsa in [false, true] {
+            let finished = finish_with(&issuer, &web, |mut claims| {
+                claims["aud"] = json!(audience);
+                claims["client_id"] = json!(CLIENT);
+                claims["scope"] = json!("openid email");
+                claims.as_object_mut().unwrap().remove("nonce");
+                let typ = Some("at+jwt");
+                if ml_dsa {
+                    MlDsaTestKey::primary().mint_with_typ(typ, &claims)
+                } else {
+                    TestKey::primary().mint_with_typ(typ, &claims)
+                }
+            });
+            match finished.await {
+                Err(WebError::IdToken(said)) => assert!(said.contains(why), "{said}"),
+                other => panic!("for {audience}, ML-DSA-44 {ml_dsa}: {other:?}"),
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn an_id_token_that_is_not_this_sign_ins_is_refused() {
+    let both = [SigningAlgorithm::Rs256, SigningAlgorithm::MlDsa44];
     for claims in [
         json!({ "iss": "https://other.example" }),
         json!({ "aud": "other" }),
@@ -269,29 +415,28 @@ async fn an_id_token_that_is_not_this_sign_ins_is_refused() {
     ] {
         let issuer = Issuer::start().await;
         issuer.world().claims = claims.clone();
-        let refused = there_and_back(&issuer, &sign_in_at(&issuer)).await;
-        assert!(
-            matches!(refused, Err(WebError::IdToken(_))),
-            "{claims}: {refused:?}"
-        );
+        for ml_dsa in [false, true] {
+            issuer.world().ml_dsa = ml_dsa;
+            let refused = there_and_back(&issuer, &sign_in_accepting(&issuer, &both)).await;
+            assert!(
+                matches!(refused, Err(WebError::IdToken(_))),
+                "{claims}, ML-DSA-44 {ml_dsa}: {refused:?}"
+            );
+        }
     }
     let issuer = Issuer::start().await;
     issuer.world().claims = json!({ "aud": [CLIENT, "api"], "azp": CLIENT });
-    there_and_back(&issuer, &sign_in_at(&issuer)).await.unwrap();
+    for ml_dsa in [false, true] {
+        issuer.world().ml_dsa = ml_dsa;
+        let web = sign_in_accepting(&issuer, &both);
+        there_and_back(&issuer, &web).await.unwrap();
+    }
 
     // Signed by a key that isn't the provider's, under the name of one that is.
-    let now = unix_now();
-    let claims =
-        json!({ "iss": issuer.url, "aud": CLIENT, "sub": "u", "iat": now, "exp": now + 60 });
     let web = sign_in_at(&issuer);
     for (key, taken) in [(TestKey::primary(), true), (TestKey::secondary(), false)] {
-        let (address, pending) = web.begin((), None).await.unwrap();
-        let back = issuer.browse(address.expose()).await;
-        let mut claims = claims.clone();
-        claims["nonce"] = serde_json::to_value(&pending).unwrap()["n"].clone();
-        let id_token = key.mint_with_kid(TestKey::primary().kid(), &claims);
-        issuer.world().tokens = json!({ "id_token": id_token });
-        let finished = web.finish(&pending, back.query().unwrap()).await;
+        let mint = |claims| key.mint_with_kid(TestKey::primary().kid(), &claims);
+        let finished = finish_with(&issuer, &web, mint).await;
         assert_eq!(finished.is_ok(), taken, "{finished:?}");
     }
     for id_token in [json!("x.y.z"), json!(null)] {
@@ -672,6 +817,42 @@ fn a_cookie_that_a_browser_would_misread_is_refused() {
     assert!(matches!(vast, Err(CookieError::TooLarge(_))));
     let vast = Cookie::at_path(APP, "a", &format!("/{}", "a".repeat(4096)));
     assert!(matches!(vast, Err(CookieError::TooLarge(_))));
+}
+
+/// An ID token kept as the hint for signing out. One signed with ML-DSA-44 is
+/// 3,891 bytes for a typical person, and longer with a long name or address.
+#[test]
+fn an_ml_dsa_44_id_token_fits_a_cookie_with_little_to_spare() {
+    // The claims slauth writes, at their own lengths.
+    let id_token = |email: &str, name: &str| {
+        let uuid = "0f8e4c1a-3b7d-4e52-9c60-1a2b3c4d5e6f";
+        MlDsaTestKey::primary().mint_with_kid_and_typ(
+            &"k".repeat(43), // a thumbprint's length, as slauth's key id is
+            Some("JWT"),
+            &json!({
+                "iss": "https://auth.stridelabs.ai", "aud": ["parcel"], "sub": uuid,
+                "jti": uuid, "sid": uuid, "iat": 1_798_858_800, "exp": 1_798_862_400,
+                "auth_time": 1_798_858_790, "nonce": "n".repeat(43), "at_hash": "h".repeat(22),
+                "email": email, "email_verified": true, "name": name,
+            }),
+        )
+    };
+    let hint = Cookie::at_path(APP, "parcel_hint", "/auth/logout").unwrap();
+    let week = Duration::from_secs(7 * 86_400);
+    let keep = |value: &str| hint.set(value, week).map(|line| line.len());
+
+    let typical = id_token("ada.lovelace@example.com", "Ada Lovelace");
+    assert_eq!(typical.len(), 3891);
+    assert_eq!(keep(&typical), Ok(3979));
+    let long = id_token(
+        &format!("{}@example.com", "a".repeat(242)),
+        &"N".repeat(100),
+    );
+    assert!(matches!(keep(&long), Err(CookieError::TooLarge(_))));
+
+    let keep = |bytes: usize| keep(&"a".repeat(bytes));
+    assert_eq!(keep(4008), Ok(4096));
+    assert_eq!(keep(4009), Err(CookieError::TooLarge(4097)));
 }
 
 #[test]

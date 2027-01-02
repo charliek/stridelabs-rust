@@ -25,7 +25,7 @@
 //!
 //! # What is signed
 //!
-//! - Header: `alg` (`EdDSA` or `ES256`, by the key), `typ`
+//! - Header: `alg` (`EdDSA`, `ES256` or `ML-DSA-44`, by the key), `typ`
 //!   `client-authentication+jwt`, and always `kid`, the key's RFC 7638
 //!   thumbprint, which is how slauth picks among an app's registered keys.
 //! - Claims: `iss` and `sub` both the client id, `aud` the issuer exactly,
@@ -35,6 +35,10 @@
 //! **An assertion is good for one request.** slauth spends its `jti` whatever
 //! the outcome, so a retry signs a new one. [`ClientAssertion`] is not
 //! `Clone`, to keep that visible.
+//!
+//! An ML-DSA-44 assertion is about 3.6 KB for a short client id, where the
+//! others are about 400 bytes. It travels in a form's body, never in a header
+//! or an address.
 //!
 //! # Never the key
 //!
@@ -48,7 +52,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::{
-    EcdsaKeyPair, Ed25519KeyPair, KeyPair as _, ECDSA_P256_SHA256_FIXED_SIGNING,
+    EcdsaKeyPair, Ed25519KeyPair, KeyPair as _, PqdsaKeyPair, ECDSA_P256_SHA256_FIXED_SIGNING,
+    ML_DSA_44_SIGNING,
 };
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
@@ -56,6 +61,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::config::redact_issuer;
+use crate::ml_dsa;
 
 /// The `client_assertion_type` of every [`ClientAssertion`] (RFC 7523 §2.2).
 pub const CLIENT_ASSERTION_TYPE: &str = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
@@ -69,7 +75,8 @@ const MAX_CLIENT_ID_BYTES: usize = 255;
 /// The header `typ` of a client assertion.
 const ASSERTION_TYP: &str = "client-authentication+jwt";
 
-/// The algorithm a key signs with. slauth accepts these two and no other.
+/// The algorithm a key signs with. slauth accepts these and no other, and
+/// `ML-DSA-44` only from the release that takes such client keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum AssertionAlgorithm {
@@ -77,14 +84,18 @@ pub enum AssertionAlgorithm {
     EdDsa,
     /// `ES256`, with a P-256 key.
     Es256,
+    /// `ML-DSA-44`, the smallest parameter set of FIPS 204, a post-quantum
+    /// signature (RFC 9964), with a key of that set.
+    MlDsa44,
 }
 
 impl AssertionAlgorithm {
-    /// The JWS `alg` value: `"EdDSA"` or `"ES256"`.
+    /// The JWS `alg` value: `"EdDSA"`, `"ES256"` or `"ML-DSA-44"`.
     pub fn as_str(self) -> &'static str {
         match self {
             AssertionAlgorithm::EdDsa => "EdDSA",
             AssertionAlgorithm::Es256 => "ES256",
+            AssertionAlgorithm::MlDsa44 => ml_dsa::NAME,
         }
     }
 }
@@ -110,8 +121,9 @@ pub enum AssertionSignerError {
          as `slauth admin client-key new` writes"
     )]
     NotPkcs8,
-    /// A PKCS#8 key that is neither Ed25519 nor P-256, or is damaged.
-    #[error("the client key is not an Ed25519 or P-256 key, or it is damaged")]
+    /// A PKCS#8 key that is none of Ed25519, P-256 and ML-DSA-44 (another
+    /// size of ML-DSA, say), or is damaged.
+    #[error("the client key is not an Ed25519, P-256 or ML-DSA-44 key, or it is damaged")]
     UnsupportedKey,
 }
 
@@ -131,6 +143,7 @@ pub enum AssertionSignError {
 enum Key {
     Ed25519(Ed25519KeyPair),
     P256(EcdsaKeyPair),
+    MlDsa44(PqdsaKeyPair),
 }
 
 struct Inner {
@@ -149,7 +162,12 @@ pub struct AssertionSigner(Arc<Inner>);
 impl AssertionSigner {
     /// A signer for `client_id` (`<app>-server` for a resource server) at
     /// `issuer`, with the private key in `pem`: an unencrypted PKCS#8 PEM,
-    /// Ed25519 or P-256, as `slauth admin client-key new` writes.
+    /// Ed25519, P-256 or ML-DSA-44, as `slauth admin client-key new` writes.
+    /// The key decides the algorithm.
+    ///
+    /// An ML-DSA-44 key reads in each form of RFC 9881 §6: its 32-byte `seed`,
+    /// which slauth writes; `both` the seed and the expanded key, which OpenSSL
+    /// writes, and which must then agree; or the `expandedKey` alone.
     ///
     /// `issuer` is slauth's, exactly as discovery's `issuer` spells it: it is
     /// the assertion's whole `aud`, so a trailing slash too many is an
@@ -175,11 +193,13 @@ impl AssertionSigner {
         if issuer.is_empty() {
             return Err(AssertionSignerError::Issuer);
         }
-        // The library's own reasons are dropped: one message covers both.
+        // The library's own reasons are dropped: one message covers them all.
         let key = if let Ok(pair) = Ed25519KeyPair::from_pkcs8(der) {
             Key::Ed25519(pair)
         } else if let Ok(pair) = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, der) {
             Key::P256(pair)
+        } else if let Ok(pair) = PqdsaKeyPair::from_pkcs8(&ML_DSA_44_SIGNING, der) {
+            Key::MlDsa44(pair)
         } else {
             return Err(AssertionSignerError::UnsupportedKey);
         };
@@ -215,6 +235,7 @@ impl AssertionSigner {
         match self.0.key {
             Key::Ed25519(_) => AssertionAlgorithm::EdDsa,
             Key::P256(_) => AssertionAlgorithm::Es256,
+            Key::MlDsa44(_) => AssertionAlgorithm::MlDsa44,
         }
     }
 
@@ -247,16 +268,20 @@ impl AssertionSigner {
             URL_SAFE_NO_PAD.encode(header.to_string()),
             URL_SAFE_NO_PAD.encode(claims.to_string())
         );
+        let signed = jws.as_bytes();
         let signature = match &inner.key {
-            Key::Ed25519(pair) => pair
-                .try_sign(jws.as_bytes())
-                .map_err(|_| AssertionSignError::Signing)?,
+            Key::Ed25519(pair) => pair.try_sign(signed).map(|made| made.as_ref().to_vec()),
             Key::P256(pair) => pair
-                .sign(&SystemRandom::new(), jws.as_bytes())
-                .map_err(|_| AssertionSignError::Signing)?,
-        };
+                .sign(&SystemRandom::new(), signed)
+                .map(|made| made.as_ref().to_vec()),
+            Key::MlDsa44(pair) => {
+                let mut made = vec![0; ML_DSA_44_SIGNING.signature_len()];
+                pair.sign(signed, &mut made).map(|_| made)
+            }
+        }
+        .map_err(|_| AssertionSignError::Signing)?;
         jws.push('.');
-        jws.push_str(&URL_SAFE_NO_PAD.encode(signature.as_ref()));
+        jws.push_str(&URL_SAFE_NO_PAD.encode(signature));
         Ok(ClientAssertion(jws))
     }
 }
@@ -319,6 +344,12 @@ fn thumbprint(key: &Key) -> Option<String> {
                 URL_SAFE_NO_PAD.encode(y)
             )
         }
+        // RFC 9964 §6: `alg` is a required member of an `AKP` key.
+        Key::MlDsa44(pair) => format!(
+            r#"{{"alg":"{}","kty":"AKP","pub":"{}"}}"#,
+            ml_dsa::NAME,
+            URL_SAFE_NO_PAD.encode(pair.public_key().as_ref())
+        ),
     };
     Some(URL_SAFE_NO_PAD.encode(Sha256::digest(jwk.as_bytes())))
 }
