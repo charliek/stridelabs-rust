@@ -11,6 +11,8 @@ for a consumer's pin.
 
 ## [Unreleased]
 
+## [0.17.0] - 2027-01-02
+
 ### ML-DSA-44 for an app's own key, and for ID tokens (stridelabs-auth, stridelabs-login)
 
 An app can prove who it is to slauth with an ML-DSA-44 key, and accept ID tokens
