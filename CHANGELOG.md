@@ -11,6 +11,8 @@ for a consumer's pin.
 
 ## [Unreleased]
 
+## [0.16.0] - 2027-01-01
+
 ### A token whose key can't be had or used is a 503 on REST routes too (stridelabs-auth, stridelabs-http)
 
 **This changes a status that clients can see.** When the issuer's keys could
