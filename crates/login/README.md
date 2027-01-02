@@ -72,7 +72,7 @@ From `v0.15.0` on, the first release with this crate:
 
 ```toml
 [dependencies]
-stridelabs-login = { git = "https://github.com/charliek/stridelabs-rust.git", tag = "v0.16.0", features = ["cli"] } # a server: ["web"]
+stridelabs-login = { git = "https://github.com/charliek/stridelabs-rust.git", tag = "v0.17.0", features = ["cli"] } # a server: ["web"]
 ```
 
 Pin every `stridelabs-*` crate of an app to the same tag. See the workspace
